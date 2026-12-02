@@ -2203,6 +2203,7 @@ code {
   .app.is-chatting .chat { display: flex; }
   .app.is-chatting .sidebar { display: none; }
   .app.is-chatting .info-panel { display: flex; }
+  .app.is-chatting.has-info .chat { display: none; }
 
   .sidebar { border-right: 0; }
   .chat-head__back { display: inline-flex; }
