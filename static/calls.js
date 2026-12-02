@@ -509,14 +509,441 @@
     socket.on('call:signal', onSignal);
   }
 
+  /* ------------------------------------------------------------ group calls */
+
+  var groupCall = null;
+  var groupInvite = null;
+
+  function gcallEl(id) { return document.getElementById(id); }
+
+  function ensureGroupInvite() {
+    if (gcallEl('gcallInvite')) return;
+    var card = document.createElement('div');
+    card.className = 'gcall-invite';
+    card.id = 'gcallInvite';
+    card.hidden = true;
+    card.innerHTML =
+      '<img class="avatar" id="gcallInviteAvatar" alt="">' +
+      '<div class="gcall-invite__body"><strong id="gcallInviteTitle">Group call</strong>' +
+      '<span id="gcallInviteText"></span></div>' +
+      '<button class="btn btn--primary btn--sm" id="gcallInviteJoin" type="button">Join</button>' +
+      '<button class="icon-btn" id="gcallInviteClose" type="button" aria-label="Dismiss">' +
+      '<svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>';
+    document.body.appendChild(card);
+    gcallEl('gcallInviteJoin').addEventListener('click', function () {
+      var pending = groupInvite;
+      card.hidden = true;
+      groupInvite = null;
+      if (pending) joinGroupCall(pending.call_id, pending);
+    });
+    gcallEl('gcallInviteClose').addEventListener('click', function () {
+      card.hidden = true;
+      groupInvite = null;
+    });
+  }
+
+  function showGroupInvite(payload) {
+    if (groupCall) {
+      deps.toast('A group call is already happening.', 'info');
+      return;
+    }
+    ensureGroupInvite();
+    groupInvite = payload;
+    var card = gcallEl('gcallInvite');
+    var avatar = gcallEl('gcallInviteAvatar');
+    avatar.src = deps.avatarSrc(payload.from_user || {});
+    gcallEl('gcallInviteTitle').textContent = (payload.group && payload.group.name) || 'Group call';
+    gcallEl('gcallInviteText').textContent =
+      (payload.from_user ? payload.from_user.display_name : 'Someone') +
+      ' started a ' + (payload.kind === 'video' ? 'video' : 'voice') + ' call';
+    card.hidden = false;
+  }
+
+  function groupTile(userId, user) {
+    var tile = document.createElement('div');
+    tile.className = 'gcall-tile';
+    tile.dataset.user = userId;
+    var video = document.createElement('video');
+    video.autoplay = true;
+    video.playsInline = true;
+    tile.appendChild(video);
+    var img = document.createElement('img');
+    img.className = 'gcall-tile__avatar';
+    img.src = deps.avatarSrc(user || {});
+    img.alt = '';
+    tile.appendChild(img);
+    var label = document.createElement('div');
+    label.className = 'gcall-tile__label';
+    var name = document.createElement('span');
+    name.textContent = (user && user.display_name) || 'Member';
+    label.appendChild(name);
+    label.insertAdjacentHTML('beforeend', '<svg class="icon"><use href="#i-mic"></use></svg>');
+    tile.appendChild(label);
+    return tile;
+  }
+
+  function paintGroupGrid() {
+    var grid = gcallEl('gcallGrid');
+    if (!grid || !groupCall) return;
+    var count = groupCall.participants.size + 1;
+    grid.dataset.count = String(Math.min(count, 6));
+    gcallEl('gcallCount').textContent = count + (count === 1 ? ' participant' : ' participants');
+  }
+
+  function addGroupTile(userId, user) {
+    var grid = gcallEl('gcallGrid');
+    if (!grid || grid.querySelector('[data-user="' + userId + '"]')) return null;
+    var tile = groupTile(userId, user);
+    if (userId === deps.userId()) {
+      tile.classList.add('gcall-tile--self');
+      var video = tile.querySelector('video');
+      video.muted = true;
+      video.classList.add('is-mirrored');
+    }
+    grid.appendChild(tile);
+    paintGroupGrid();
+    return tile;
+  }
+
+  function removeGroupTile(userId) {
+    var grid = gcallEl('gcallGrid');
+    if (!grid) return;
+    var tile = grid.querySelector('[data-user="' + userId + '"]');
+    if (tile) tile.remove();
+    paintGroupGrid();
+  }
+
+  function createGroupPeer(userId) {
+    var pc = new RTCPeerConnection({ iceServers: deps.config.ice_servers || [] });
+    var entry = groupCall.peers.get(userId);
+    if (entry) {
+      entry.pc = pc;
+      if (entry.stream) attachGroupStream(userId, entry.stream);
+    }
+    (groupCall.localStream ? groupCall.localStream.getTracks() : []).forEach(function (track) {
+      pc.addTrack(track, groupCall.localStream);
+    });
+    pc.onicecandidate = function (event) {
+      if (event.candidate) {
+        deps.socket.emit('groupcall:signal', {
+          call_id: groupCall.id,
+          to: userId,
+          payload: { candidate: event.candidate }
+        });
+      }
+    };
+    pc.ontrack = function (event) {
+      var stream = event.streams[0];
+      var current = groupCall && groupCall.peers.get(userId);
+      if (current) current.stream = stream;
+      attachGroupStream(userId, stream);
+    };
+    pc.onconnectionstatechange = function () {
+      if (pc.connectionState === 'failed' && groupCall) {
+        deps.toast('A participant lost connection.', 'error');
+      }
+    };
+    return pc;
+  }
+
+  function attachGroupStream(userId, stream) {
+    var tile = gcallEl('gcallGrid') && gcallEl('gcallGrid').querySelector('[data-user="' + userId + '"]');
+    if (!tile) return;
+    var video = tile.querySelector('video');
+    if (video && video.srcObject !== stream) {
+      video.srcObject = stream;
+      video.play().catch(function () {});
+      tile.classList.add('has-video');
+    }
+  }
+
+  function groupMedia(kind) {
+    return navigator.mediaDevices.getUserMedia({
+      audio: true,
+      video: kind === 'video'
+    });
+  }
+
+  function beginGroupSession(payload, stream, callId) {
+    groupCall = {
+      id: callId,
+      conversationId: payload.conversation_id,
+      kind: payload.kind || 'audio',
+      localStream: stream,
+      participants: new Map(),
+      peers: new Map(),
+      muted: false,
+      cameraOff: false,
+      connectedAt: Date.now(),
+      timer: null
+    };
+    var overlay = gcallEl('groupCall');
+    overlay.hidden = false;
+    overlay.classList.remove('is-minimized');
+    gcallEl('gcallGrid').replaceChildren();
+    gcallEl('gcallTitle').textContent = payload.group_name || 'Group call';
+    gcallEl('gcallStatus').textContent = payload.kind === 'video' ? 'Video group call' : 'Voice group call';
+
+    addGroupTile(deps.userId(), deps.me() || {});
+    attachGroupStream(deps.userId(), stream);
+
+    if (groupCall.timer) clearInterval(groupCall.timer);
+    groupCall.timer = setInterval(function () {
+      var seconds = Math.floor((Date.now() - groupCall.connectedAt) / 1000);
+      gcallEl('gcallTimer').textContent = fmtDuration(seconds);
+    }, 1000);
+
+    beep(false);
+  }
+
+  function startGroupCall(conv, kind) {
+    if (!navigator.mediaDevices) {
+      deps.toast('Calls need a secure connection (HTTPS or localhost).', 'error');
+      return;
+    }
+    if (groupCall || session) {
+      deps.toast('You are already in a call.', 'info');
+      return;
+    }
+    if (!conv || conv.type !== 'group') return;
+
+    deps.toast('Starting group call…', 'info', 2000);
+    groupMedia(kind).then(function (stream) {
+      ensureGroupInvite();
+      deps.socket.emit('groupcall:start', {
+        conversation_id: conv.id,
+        kind: kind
+      });
+      var pending = {
+        conversation_id: conv.id,
+        kind: kind,
+        group_name: conv.title
+      };
+      var onStarted = function (state) {
+        deps.socket.off('groupcall:started', onStarted);
+        if (!state || !state.call_id) return;
+        beginGroupSession(pending, stream, state.call_id);
+      };
+      deps.socket.on('groupcall:started', onStarted);
+      setTimeout(function () {
+        deps.socket.off('groupcall:started', onStarted);
+        if (!groupCall) {
+          stream.getTracks().forEach(function (track) { track.stop(); });
+        }
+      }, 12000);
+    }).catch(function () {
+      deps.toast('Microphone or camera permission was blocked.', 'error');
+    });
+  }
+
+  function joinGroupCall(callId, info) {
+    if (!navigator.mediaDevices) {
+      deps.toast('Calls need a secure connection (HTTPS or localhost).', 'error');
+      return;
+    }
+    if (groupCall) return;
+    var kind = (info && info.kind) || 'audio';
+    groupMedia(kind).then(function (stream) {
+      deps.socket.emit('groupcall:join', { call_id: callId });
+
+      var onJoined = function (payload) {
+        deps.socket.off('groupcall:joined', onJoined);
+        var call = payload.call;
+        var self = call.participants.find(function (p) { return p.user.id === deps.userId(); });
+        beginGroupSession({
+          conversation_id: call.conversation_id,
+          kind: call.kind,
+          group_name: (info && info.group && info.group.name) || (info && info.group_name) || 'Group call'
+        }, stream, callId);
+
+        (payload.peers || []).forEach(function (peer) {
+          groupCall.participants.set(peer.id, { user: peer, muted: false, camera: false });
+          addGroupTile(peer.id, peer);
+        });
+        (call.participants || []).forEach(function (participant) {
+          if (participant.user.id === deps.userId()) return;
+          groupCall.participants.set(participant.user.id, participant);
+          addGroupTile(participant.user.id, participant.user);
+        });
+        paintGroupGrid();
+
+        (payload.peers || []).forEach(function (peer) {
+          var pc = createGroupPeer(peer.id);
+          pc.createOffer().then(function (offer) {
+            return pc.setLocalDescription(offer);
+          }).then(function () {
+            deps.socket.emit('groupcall:signal', {
+              call_id: callId,
+              to: peer.id,
+              payload: { sdp: pc.localDescription }
+            });
+          }).catch(function () {});
+        });
+      };
+      deps.socket.on('groupcall:joined', onJoined);
+
+      deps.socket.emit('groupcall:media', {
+        call_id: callId,
+        muted: false,
+        camera: kind === 'video'
+      });
+    }).catch(function () {
+      deps.toast('Could not access your microphone or camera.', 'error');
+    });
+  }
+
+  function leaveGroupCall(silent) {
+    if (!groupCall) return;
+    var callId = groupCall.id;
+    if (groupCall.timer) clearInterval(groupCall.timer);
+    groupCall.peers.forEach(function (entry) {
+      if (entry.pc) entry.pc.close();
+    });
+    if (groupCall.localStream) {
+      groupCall.localStream.getTracks().forEach(function (track) { track.stop(); });
+    }
+    deps.socket.emit('groupcall:leave', { call_id: callId });
+    groupCall = null;
+    var overlay = gcallEl('groupCall');
+    if (overlay) { overlay.hidden = true; overlay.classList.remove('is-minimized'); }
+    var grid = gcallEl('gcallGrid');
+    if (grid) grid.replaceChildren();
+    if (!silent) deps.toast('You left the call.', 'info', 2200);
+  }
+
+  function toggleGroupMute() {
+    if (!groupCall) return;
+    groupCall.muted = !groupCall.muted;
+    groupCall.localStream.getAudioTracks().forEach(function (track) { track.enabled = !groupCall.muted; });
+    setIcon(gcallEl('gcallMute'), groupCall.muted ? 'mic-off' : 'mic');
+    gcallEl('gcallMute').classList.toggle('is-off', groupCall.muted);
+    deps.socket.emit('groupcall:media', { call_id: groupCall.id, muted: groupCall.muted });
+  }
+
+  function toggleGroupCamera() {
+    if (!groupCall) return;
+    var tracks = groupCall.localStream.getVideoTracks();
+    if (!tracks.length) {
+      deps.toast('This is a voice-only call.', 'info');
+      return;
+    }
+    groupCall.cameraOff = !groupCall.cameraOff;
+    tracks.forEach(function (track) { track.enabled = !groupCall.cameraOff; });
+    setIcon(gcallEl('gcallCamera'), groupCall.cameraOff ? 'video-off' : 'video');
+    gcallEl('gcallCamera').classList.toggle('is-off', groupCall.cameraOff);
+    deps.socket.emit('groupcall:media', { call_id: groupCall.id, camera: !groupCall.cameraOff });
+  }
+
+  function bindGroupUi() {
+    var mute = gcallEl('gcallMute');
+    var camera = gcallEl('gcallCamera');
+    var leave = gcallEl('gcallLeave');
+    var minimize = gcallEl('gcallMinimize');
+    if (mute) mute.addEventListener('click', toggleGroupMute);
+    if (camera) camera.addEventListener('click', toggleGroupCamera);
+    if (leave) leave.addEventListener('click', function () { leaveGroupCall(); });
+    if (minimize) {
+      minimize.addEventListener('click', function () {
+        var overlay = gcallEl('groupCall');
+        overlay.classList.toggle('is-minimized');
+      });
+    }
+  }
+
+  function bindGroupSocket() {
+    var socket = deps.socket;
+    socket.on('groupcall:incoming', function (payload) {
+      if (socket.id === undefined) return;
+      showGroupInvite(payload);
+    });
+
+    socket.on('groupcall:peer-joined', function (payload) {
+      if (!groupCall || payload.call_id !== groupCall.id) return;
+      groupCall.participants.set(payload.participant.user.id, payload.participant);
+      addGroupTile(payload.participant.user.id, payload.participant.user);
+    });
+
+    socket.on('groupcall:peer-left', function (payload) {
+      if (!groupCall || payload.call_id !== groupCall.id) return;
+      var entry = groupCall.peers.get(payload.user_id);
+      if (entry && entry.pc) entry.pc.close();
+      groupCall.peers.delete(payload.user_id);
+      groupCall.participants.delete(payload.user_id);
+      removeGroupTile(payload.user_id);
+    });
+
+    socket.on('groupcall:state', function (state) {
+      if (!groupCall || state.call_id !== groupCall.id) return;
+      (state.participants || []).forEach(function (participant) {
+        var tile = gcallEl('gcallGrid').querySelector('[data-user="' + participant.user.id + '"]');
+        if (!tile) return;
+        tile.classList.toggle('is-muted', !!participant.muted);
+        tile.classList.toggle('is-camera-off', !participant.camera && state.kind === 'video');
+        var use = tile.querySelector('.gcall-tile__label use');
+        if (use) use.setAttribute('href', participant.muted ? '#i-mic-off' : '#i-mic');
+      });
+      gcallEl('gcallStatus').textContent =
+        (state.kind === 'video' ? 'Video' : 'Voice') + ' group call · hosted by ' +
+        ((state.participants[0] && state.participants[0].user.display_name) || 'a member');
+    });
+
+    socket.on('groupcall:ended', function (payload) {
+      if (!groupCall || payload.call_id !== groupCall.id) return;
+      leaveGroupCall(true);
+      deps.toast('The group call ended.', 'info');
+    });
+
+    socket.on('groupcall:error', function (payload) {
+      var reason = payload && payload.reason;
+      deps.toast(reason === 'busy' ? 'You are already in a call.' : 'Could not join that call.', 'error');
+    });
+
+    socket.on('groupcall:signal', function (payload) {
+      if (!groupCall || payload.call_id !== groupCall.id) return;
+      var from = payload.from;
+      var data = payload.payload || {};
+      var entry = groupCall.peers.get(from) || { user: null, pc: null };
+      groupCall.peers.set(from, entry);
+
+      if (data.sdp) {
+        if (data.sdp.type === 'offer') {
+          var pc = entry.pc || createGroupPeer(from);
+          pc.setRemoteDescription(new RTCSessionDescription(data.sdp)).then(function () {
+            return pc.createAnswer();
+          }).then(function (answer) {
+            return pc.setLocalDescription(answer);
+          }).then(function () {
+            deps.socket.emit('groupcall:signal', {
+              call_id: groupCall.id,
+              to: from,
+              payload: { sdp: pc.localDescription }
+            });
+          }).catch(function () {});
+        } else if (entry.pc) {
+          entry.pc.setRemoteDescription(new RTCSessionDescription(data.sdp)).catch(function () {});
+        }
+      } else if (data.candidate && entry.pc) {
+        entry.pc.addIceCandidate(new RTCIceCandidate(data.candidate)).catch(function () {});
+      }
+    });
+  }
+
+  function groupCallActive() {
+    return !!groupCall;
+  }
+
   window.BreadgramCalls = {
     init: function (options) {
       deps = options;
       cacheElements();
       bindUi();
       bindSocket();
+      bindGroupUi();
+      bindGroupSocket();
     },
     start: start,
+    startGroup: startGroupCall,
+    isGroupActive: groupCallActive,
     onPresence: function () { /* reserved for future presence-aware call UI */ },
     isBusy: function () { return !!session; }
   };

@@ -37,6 +37,10 @@
         <button class="icon-btn" id="newChatBtn" aria-label="New chat" title="New chat">
           <svg class="icon" aria-hidden="true"><use href="#i-edit"></use></svg>
         </button>
+        <button class="icon-btn icon-btn--badge" id="notifBtn" aria-label="Notifications" title="Notifications">
+          <svg class="icon" aria-hidden="true"><use href="#i-bell"></use></svg>
+          <span class="icon-btn__badge" id="notifBadge" hidden>0</span>
+        </button>
         <button class="icon-btn" id="themeBtn" aria-label="Switch theme" title="Switch theme">
           <svg class="icon icon--moon" aria-hidden="true"><use href="#i-moon"></use></svg>
           <svg class="icon icon--sun" aria-hidden="true"><use href="#i-sun"></use></svg>
@@ -55,12 +59,43 @@
       </button>
     </div>
 
+    <nav class="view-tabs" id="viewTabs" role="tablist" aria-label="Sections">
+      <button class="view-tab is-active" data-view="chats" role="tab" aria-selected="true" type="button">Chats</button>
+      <button class="view-tab" data-view="status" role="tab" aria-selected="false" type="button">Status</button>
+      <button class="view-tab" data-view="calls" role="tab" aria-selected="false" type="button">Calls</button>
+    </nav>
+
     <div class="segmented" id="filterTabs" role="tablist" aria-label="Conversation filters">
       <button class="segmented__item is-active" data-filter="all" role="tab" aria-selected="true" type="button">All</button>
       <button class="segmented__item" data-filter="unread" role="tab" aria-selected="false" type="button">Unread</button>
     </div>
 
     <div class="conv-list" id="convList" role="list"></div>
+
+    <div class="panel-view" id="statusView" hidden>
+      <button class="status-mine" id="statusMine" type="button">
+        <span class="status-mine__ring"><img class="avatar" id="statusMineAvatar" alt=""></span>
+        <span class="status-mine__text">
+          <strong>My status</strong>
+          <small id="statusMineHint">Tap to add a status update</small>
+        </span>
+        <span class="status-mine__add" id="statusAddBtn" role="button" aria-label="Add status">
+          <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+        </span>
+      </button>
+      <h3 class="panel-title">Recent updates</h3>
+      <div class="status-rings" id="statusRings"></div>
+      <p class="muted small panel-note" id="statusEmpty" hidden>No status updates in the last 24 hours.</p>
+    </div>
+
+    <div class="panel-view" id="callsView" hidden>
+      <div class="panel-head">
+        <h3 class="panel-title">Calls</h3>
+        <button class="link-btn" id="clearCalls" type="button">Clear</button>
+      </div>
+      <div class="call-list" id="callList"></div>
+      <p class="muted small panel-note" id="callsEmpty" hidden>No calls yet.</p>
+    </div>
 
     <footer class="sidebar__foot">
       <button class="foot-user" id="footUser" type="button">
@@ -125,11 +160,25 @@
           <button class="icon-btn" id="videoCallBtn" aria-label="Video call" title="Video call">
             <svg class="icon" aria-hidden="true"><use href="#i-video"></use></svg>
           </button>
+          <button class="icon-btn" id="chatSearchBtn" aria-label="Search messages" title="Search messages">
+            <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
+          </button>
+          <button class="icon-btn" id="chatMenuBtn" aria-label="Chat actions" title="Chat actions">
+            <svg class="icon" aria-hidden="true"><use href="#i-more"></use></svg>
+          </button>
           <button class="icon-btn" id="peerInfoBtn" aria-label="Contact info" title="Contact info">
             <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
           </button>
         </div>
       </header>
+
+      <div class="pinned-bar" id="pinnedBar" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#i-pin"></use></svg>
+        <span class="pinned-bar__text" id="pinnedText"></span>
+        <button class="icon-btn" id="pinnedClose" type="button" aria-label="Hide pinned message">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
 
       <div class="selection-bar" id="selectionBar" hidden>
         <button class="icon-btn" id="selectionCancel" aria-label="Cancel selection">
@@ -196,9 +245,22 @@
       <div class="recording" id="recordingBar" hidden>
         <span class="recording__dot"></span>
         <span class="recording__time" id="recordingTime">0:00</span>
-        <span class="recording__hint">Recording voice message</span>
+        <div class="recording__wave" id="recordingWave"></div>
         <button class="btn btn--ghost btn--sm" id="recordingCancel" type="button">Cancel</button>
-        <button class="btn btn--primary btn--sm" id="recordingSend" type="button">Send</button>
+        <button class="btn btn--primary btn--sm" id="recordingSend" type="button">Done</button>
+      </div>
+
+      <div class="voice-preview" id="voicePreview" hidden>
+        <button class="voice__play" id="voicePreviewPlay" type="button" aria-label="Play recording">
+          <svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg>
+        </button>
+        <div class="voice-preview__body">
+          <div class="voice-preview__wave" id="voicePreviewWave"></div>
+          <span class="voice-preview__time" id="voicePreviewTime">0:00</span>
+        </div>
+        <button class="btn btn--ghost btn--sm" id="voicePreviewDiscard" type="button">Discard</button>
+        <button class="btn btn--primary btn--sm" id="voicePreviewSend" type="button">Send</button>
+        <audio id="voicePreviewAudio" preload="metadata"></audio>
       </div>
     </section>
   </main>
@@ -212,6 +274,7 @@
       </button>
     </header>
     <div class="info-panel__scroll">
+      <div id="contactInfo">
       <div class="info-hero">
         <img class="avatar avatar--xl" id="infoAvatar" alt="">
         <h2 id="infoName">—</h2>
@@ -226,14 +289,15 @@
 
       <section class="info-block">
         <h4>Shared media</h4>
-        <div class="media-grid" id="infoMedia"></div>
-        <p class="muted small" id="infoMediaEmpty">Nothing shared yet.</p>
-      </section>
-
-      <section class="info-block">
-        <h4>Documents</h4>
-        <ul class="doc-list" id="infoDocs"></ul>
-        <p class="muted small" id="infoDocsEmpty">No documents shared.</p>
+        <div class="gallery-tabs" id="galleryTabs" role="tablist">
+          <button class="gallery-tab is-active" data-kind="images" type="button">Photos</button>
+          <button class="gallery-tab" data-kind="videos" type="button">Videos</button>
+          <button class="gallery-tab" data-kind="audio" type="button">Audio</button>
+          <button class="gallery-tab" data-kind="documents" type="button">Docs</button>
+          <button class="gallery-tab" data-kind="links" type="button">Links</button>
+        </div>
+        <div class="media-grid" id="infoGallery"></div>
+        <p class="muted small" id="infoGalleryEmpty">Nothing shared yet.</p>
       </section>
 
       <section class="info-block info-block--actions">
@@ -246,6 +310,8 @@
           <span>Clear chat for me</span>
         </button>
       </section>
+      </div>
+      <div id="groupInfo" hidden></div>
     </div>
   </aside>
 </div>
@@ -288,6 +354,9 @@
         </button>
         <button class="settings__tab" data-tab="preferences" type="button">
           <svg class="icon" aria-hidden="true"><use href="#i-sliders"></use></svg><span>Preferences</span>
+        </button>
+        <button class="settings__tab" data-tab="privacy" type="button">
+          <svg class="icon" aria-hidden="true"><use href="#i-lock"></use></svg><span>Privacy</span>
         </button>
         <button class="settings__tab" data-tab="account" type="button">
           <svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg><span>Account</span>
@@ -359,6 +428,63 @@
           <div class="pref-group">
             <h4>Storage</h4>
             <p class="muted small">Messages are stored in <code>data/messages.json</code> on the server. Uploaded files live in <code>uploads/</code>.</p>
+          </div>
+        </section>
+
+        <section class="settings__panel" data-panel="privacy">
+          <div class="pref-group">
+            <h4>Privacy</h4>
+            <label class="field field--row">
+              <span>Last seen</span>
+              <select data-privacy="last_seen">
+                <option value="everyone">Everyone</option>
+                <option value="contacts">My contacts</option>
+                <option value="nobody">Nobody</option>
+              </select>
+            </label>
+            <label class="field field--row">
+              <span>Online status</span>
+              <select data-privacy="online">
+                <option value="everyone">Everyone</option>
+                <option value="contacts">My contacts</option>
+                <option value="nobody">Nobody</option>
+              </select>
+            </label>
+            <label class="field field--row">
+              <span>Profile photo</span>
+              <select data-privacy="avatar">
+                <option value="everyone">Everyone</option>
+                <option value="contacts">My contacts</option>
+                <option value="nobody">Nobody</option>
+              </select>
+            </label>
+            <label class="field field--row">
+              <span>About</span>
+              <select data-privacy="bio">
+                <option value="everyone">Everyone</option>
+                <option value="contacts">My contacts</option>
+                <option value="nobody">Nobody</option>
+              </select>
+            </label>
+            <label class="field field--row">
+              <span>Status updates</span>
+              <select data-privacy="status">
+                <option value="everyone">Everyone</option>
+                <option value="contacts">My contacts</option>
+                <option value="nobody">Nobody</option>
+              </select>
+            </label>
+            <label class="switch-row">
+              <span><strong>Read receipts</strong><small>Let people know when you have read their messages.</small></span>
+              <input type="checkbox" id="prefReadReceipts">
+              <i class="switch" aria-hidden="true"></i>
+            </label>
+          </div>
+
+          <div class="pref-group">
+            <h4>Blocked contacts</h4>
+            <div class="blocked-list" id="blockedList"></div>
+            <p class="muted small" id="blockedEmpty">You haven't blocked anyone.</p>
           </div>
         </section>
 
@@ -516,6 +642,349 @@
 <input type="file" id="photoInput" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm" hidden multiple>
 <input type="file" id="docInput" accept=".pdf,.txt,.md,.csv,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip,.rar,.7z,.rtf,.odt,.epub" hidden>
 
+<!-- ─────────────────────────────  Status & calls views  ───────────────────────────── -->
+    <div class="panel-view" id="statusView" hidden>
+      <button class="status-mine" id="statusMine" type="button">
+        <span class="status-mine__ring"><img class="avatar" id="statusMineAvatar" alt=""></span>
+        <span class="status-mine__text">
+          <strong>My status</strong>
+          <small id="statusMineHint">Tap to add a status update</small>
+        </span>
+        <span class="status-mine__add" id="statusAddBtn" role="button" aria-label="Add status">
+          <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+        </span>
+      </button>
+      <h3 class="panel-title">Recent updates</h3>
+      <div class="status-rings" id="statusRings"></div>
+      <p class="muted small panel-note" id="statusEmpty" hidden>No status updates in the last 24 hours.</p>
+    </div>
+
+    <div class="panel-view" id="callsView" hidden>
+      <div class="panel-head">
+        <h3 class="panel-title">Calls</h3>
+        <button class="link-btn" id="clearCalls" type="button">Clear</button>
+      </div>
+      <div class="call-list" id="callList"></div>
+      <p class="muted small panel-note" id="callsEmpty" hidden>No calls yet.</p>
+    </div>
+
+<!-- ─────────────────────────────  Status composer  ───────────────────────────── -->
+<div class="modal" id="statusComposer" hidden>
+  <div class="modal__backdrop" data-close-modal></div>
+  <div class="modal__card modal__card--narrow" role="dialog" aria-modal="true" aria-labelledby="statusComposerTitle">
+    <header class="modal__head">
+      <h2 id="statusComposerTitle">New status</h2>
+      <button class="icon-btn" data-close-modal aria-label="Close">
+        <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+      </button>
+    </header>
+    <form id="statusForm" class="form form--tight">
+      <label class="field">
+        <span class="field__label">Text</span>
+        <textarea id="statusText" rows="3" maxlength="700" placeholder="What are you up to?"></textarea>
+      </label>
+      <div class="field">
+        <span class="field__label">Background</span>
+        <div class="swatches" id="statusSwatches"></div>
+      </div>
+      <label class="field">
+        <span class="field__label">Photo or video (optional)</span>
+        <input type="file" id="statusFile" accept="image/*,video/*">
+      </label>
+      <label class="field" id="statusCaptionField" hidden>
+        <span class="field__label">Caption</span>
+        <input type="text" id="statusCaption" maxlength="200" placeholder="Add a caption">
+      </label>
+      <label class="field">
+        <span class="field__label">Who can see this</span>
+        <select id="statusPrivacy">
+          <option value="contacts">My contacts</option>
+          <option value="everyone">Everyone</option>
+          <option value="selected">Only selected people</option>
+          <option value="except">Everyone except…</option>
+        </select>
+      </label>
+      <div class="field" id="statusSelectedField" hidden>
+        <span class="field__label">Choose people</span>
+        <div class="chip-select" id="statusSelectedList"></div>
+      </div>
+      <div class="modal__actions">
+        <button class="btn btn--ghost" type="button" data-close-modal>Cancel</button>
+        <button class="btn btn--primary" type="submit">Post status</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ─────────────────────────────  Status viewer  ───────────────────────────── -->
+<div class="status-viewer" id="statusViewer" hidden>
+  <div class="status-viewer__stage">
+    <div class="status-viewer__progress" id="statusProgress"></div>
+    <header class="status-viewer__head">
+      <img class="avatar" id="statusOwnerAvatar" alt="">
+      <div class="status-viewer__who">
+        <strong id="statusOwnerName">—</strong>
+        <span id="statusTime"></span>
+      </div>
+      <button class="icon-btn" id="statusClose" aria-label="Close status">
+        <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+      </button>
+    </header>
+    <div class="status-viewer__body" id="statusBody"></div>
+    <button class="status-viewer__nav status-viewer__nav--prev" id="statusPrev" aria-label="Previous status">
+      <svg class="icon" aria-hidden="true"><use href="#i-chevron-right"></use></svg>
+    </button>
+    <button class="status-viewer__nav status-viewer__nav--next" id="statusNext" aria-label="Next status">
+      <svg class="icon" aria-hidden="true"><use href="#i-chevron-right"></use></svg>
+    </button>
+    <footer class="status-viewer__foot">
+      <p class="status-viewer__caption" id="statusCaption"></p>
+      <span class="status-viewer__views" id="statusViews"></span>
+      <form class="status-viewer__reply" id="statusReplyForm">
+        <input type="text" id="statusReplyInput" placeholder="Reply to status" maxlength="500" autocomplete="off">
+        <button class="icon-btn" type="submit" aria-label="Send reply">
+          <svg class="icon" aria-hidden="true"><use href="#i-send"></use></svg>
+        </button>
+      </form>
+    </footer>
+  </div>
+</div>
+
+<!-- ─────────────────────────────  Create group  ───────────────────────────── -->
+<div class="modal" id="groupModal" hidden>
+  <div class="modal__backdrop" data-close-modal></div>
+  <div class="modal__card" role="dialog" aria-modal="true" aria-labelledby="groupModalTitle">
+    <header class="modal__head">
+      <h2 id="groupModalTitle">New group</h2>
+      <button class="icon-btn" data-close-modal aria-label="Close">
+        <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+      </button>
+    </header>
+    <form id="groupForm" class="form form--tight">
+      <div class="group-head">
+        <label class="group-avatar" id="groupAvatarPick" title="Add a group photo">
+          <input type="file" id="groupAvatarInput" accept="image/*" hidden>
+          <img class="avatar avatar--lg" id="groupAvatarPreview" alt="">
+          <span class="group-avatar__badge"><svg class="icon" aria-hidden="true"><use href="#i-camera"></use></svg></span>
+        </label>
+        <div class="group-head__fields">
+          <label class="field">
+            <span class="field__label">Group name</span>
+            <input type="text" id="groupName" maxlength="60" placeholder="Weekend trip" required>
+          </label>
+          <label class="field">
+            <span class="field__label">Description</span>
+            <input type="text" id="groupDescription" maxlength="300" placeholder="Optional">
+          </label>
+        </div>
+      </div>
+      <div class="field">
+        <span class="field__label">Members <span class="muted small" id="groupSelectedCount">0 selected</span></span>
+        <div class="chip-select" id="groupSelected"></div>
+        <div class="search search--inline">
+          <svg class="icon search__icon" aria-hidden="true"><use href="#i-search"></use></svg>
+          <input id="groupMemberSearch" type="text" placeholder="Search people" autocomplete="off">
+        </div>
+        <div class="user-results user-results--compact" id="groupMemberResults"></div>
+      </div>
+      <div class="modal__actions">
+        <button class="btn btn--ghost" type="button" data-close-modal>Cancel</button>
+        <button class="btn btn--primary" type="submit">Create group</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ─────────────────────────────  Group edit  ───────────────────────────── -->
+<div class="modal" id="groupEditModal" hidden>
+  <div class="modal__backdrop" data-close-modal></div>
+  <div class="modal__card modal__card--narrow" role="dialog" aria-modal="true" aria-labelledby="groupEditTitle">
+    <header class="modal__head">
+      <h2 id="groupEditTitle">Edit group</h2>
+      <button class="icon-btn" data-close-modal aria-label="Close">
+        <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+      </button>
+    </header>
+    <form id="groupEditForm" class="form form--tight">
+      <label class="group-avatar" id="groupEditAvatarPick" title="Change group photo">
+        <input type="file" id="groupEditAvatarInput" accept="image/*" hidden>
+        <img class="avatar avatar--lg" id="groupEditAvatarPreview" alt="">
+        <span class="group-avatar__badge"><svg class="icon" aria-hidden="true"><use href="#i-camera"></use></svg></span>
+      </label>
+      <label class="field">
+        <span class="field__label">Group name</span>
+        <input type="text" id="groupEditName" maxlength="60" required>
+      </label>
+      <label class="field">
+        <span class="field__label">Description</span>
+        <textarea id="groupEditDescription" rows="3" maxlength="300"></textarea>
+      </label>
+      <div class="modal__actions">
+        <button class="btn btn--ghost" type="button" data-close-modal>Cancel</button>
+        <button class="btn btn--primary" type="submit">Save changes</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ─────────────────────────────  Add members  ───────────────────────────── -->
+<div class="modal" id="addMembersModal" hidden>
+  <div class="modal__backdrop" data-close-modal></div>
+  <div class="modal__card modal__card--narrow" role="dialog" aria-modal="true" aria-labelledby="addMembersTitle">
+    <header class="modal__head">
+      <h2 id="addMembersTitle">Add members</h2>
+      <button class="icon-btn" data-close-modal aria-label="Close">
+        <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+      </button>
+    </header>
+    <div class="form form--tight">
+      <div class="search search--inline">
+        <svg class="icon search__icon" aria-hidden="true"><use href="#i-search"></use></svg>
+        <input id="addMemberSearch" type="text" placeholder="Search people" autocomplete="off">
+      </div>
+      <div class="chip-select" id="addMemberSelected"></div>
+      <div class="user-results user-results--compact" id="addMemberResults"></div>
+      <div class="modal__actions">
+        <button class="btn btn--ghost" type="button" data-close-modal>Cancel</button>
+        <button class="btn btn--primary" type="button" id="addMembersConfirm">Add members</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ─────────────────────────────  Profile  ───────────────────────────── -->
+<div class="modal" id="profileModal" hidden>
+  <div class="modal__backdrop" data-close-modal></div>
+  <div class="modal__card modal__card--narrow" role="dialog" aria-modal="true" aria-labelledby="profileName">
+    <header class="modal__head">
+      <h2 id="profileTitle">Profile</h2>
+      <button class="icon-btn" data-close-modal aria-label="Close">
+        <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+      </button>
+    </header>
+    <div class="profile">
+      <button class="profile__avatar" id="profileAvatarBtn" type="button">
+        <img class="avatar avatar--xl" id="profileAvatar" alt="">
+      </button>
+      <h2 id="profileName">—</h2>
+      <p class="muted" id="profileUsername">@—</p>
+      <span class="status-pill" id="profileStatus">offline</span>
+      <p class="profile__bio" id="profileBio"></p>
+      <div class="profile__actions">
+        <button class="btn btn--primary btn--sm" id="profileMessageBtn" type="button">Message</button>
+        <button class="btn btn--ghost btn--sm" id="profileContactBtn" type="button">Add contact</button>
+        <button class="btn btn--ghost btn--sm btn--danger" id="profileBlockBtn" type="button">Block</button>
+      </div>
+      <section class="profile__section" id="profileGroupsSection" hidden>
+        <h4>Groups in common</h4>
+        <div class="profile__groups" id="profileGroups"></div>
+      </section>
+      <section class="profile__section" id="profileMediaSection" hidden>
+        <h4>Shared media</h4>
+        <div class="media-grid" id="profileMedia"></div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<!-- ─────────────────────────────  Forward  ───────────────────────────── -->
+<div class="modal" id="forwardModal" hidden>
+  <div class="modal__backdrop" data-close-modal></div>
+  <div class="modal__card modal__card--narrow" role="dialog" aria-modal="true" aria-labelledby="forwardTitle">
+    <header class="modal__head">
+      <h2 id="forwardTitle">Forward message</h2>
+      <button class="icon-btn" data-close-modal aria-label="Close">
+        <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+      </button>
+    </header>
+    <div class="form form--tight">
+      <div class="forward-list" id="forwardList"></div>
+      <div class="modal__actions">
+        <button class="btn btn--ghost" type="button" data-close-modal>Cancel</button>
+        <button class="btn btn--primary" type="button" id="forwardConfirm">Forward</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ─────────────────────────────  Prompt (edit message)  ───────────────────────────── -->
+<div class="modal" id="promptModal" hidden>
+  <div class="modal__backdrop" data-close-modal></div>
+  <div class="modal__card modal__card--narrow" role="dialog" aria-modal="true" aria-labelledby="promptTitle">
+    <header class="modal__head">
+      <h2 id="promptTitle">Edit</h2>
+      <button class="icon-btn" data-close-modal aria-label="Close">
+        <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+      </button>
+    </header>
+    <form id="promptForm" class="form form--tight">
+      <label class="field">
+        <span class="field__label">Message</span>
+        <textarea id="promptInput" rows="3" maxlength="8000"></textarea>
+      </label>
+      <div class="modal__actions">
+        <button class="btn btn--ghost" type="button" id="promptCancel">Cancel</button>
+        <button class="btn btn--primary" type="submit">Save</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ─────────────────────────────  Notifications  ───────────────────────────── -->
+<div class="popover popover--panel" id="notifPop" hidden role="dialog" aria-label="Notifications">
+  <header class="popover__head">
+    <strong>Notifications</strong>
+    <button class="link-btn" id="notifReadAll" type="button">Mark all read</button>
+  </header>
+  <div class="notif-list" id="notifList"></div>
+  <p class="muted small popover__empty" id="notifEmpty">You're all caught up.</p>
+</div>
+
+<!-- ─────────────────────────────  Chat menu  ───────────────────────────── -->
+<div class="menu" id="chatMenuPop" hidden role="menu"></div>
+
+<!-- ─────────────────────────────  In-chat search  ───────────────────────────── -->
+<div class="chat-search" id="chatSearch" hidden>
+  <div class="chat-search__bar">
+    <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
+    <input type="search" id="chatSearchInput" placeholder="Search in this conversation" autocomplete="off">
+    <button class="icon-btn" id="chatSearchClose" aria-label="Close search">
+      <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+    </button>
+  </div>
+  <div class="chat-search__results" id="chatSearchResults"></div>
+</div>
+
+<!-- ─────────────────────────────  Group call  ───────────────────────────── -->
+<div class="gcall" id="groupCall" hidden>
+  <header class="gcall__head">
+    <div>
+      <strong id="gcallTitle">Group call</strong>
+      <span id="gcallStatus">Connecting…</span>
+    </div>
+    <div class="gcall__meta">
+      <span id="gcallCount">1 participant</span>
+      <span id="gcallTimer">00:00</span>
+      <button class="icon-btn" id="gcallMinimize" aria-label="Minimize">
+        <svg class="icon" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
+      </button>
+    </div>
+  </header>
+  <div class="gcall__grid" id="gcallGrid"></div>
+  <footer class="gcall__controls">
+    <button class="call-btn" id="gcallMute" aria-label="Mute microphone">
+      <svg class="icon" aria-hidden="true"><use href="#i-mic"></use></svg>
+    </button>
+    <button class="call-btn" id="gcallCamera" aria-label="Turn camera off">
+      <svg class="icon" aria-hidden="true"><use href="#i-video"></use></svg>
+    </button>
+    <button class="call-btn call-btn--end" id="gcallLeave" aria-label="Leave call">
+      <svg class="icon" aria-hidden="true"><use href="#i-phone-off"></use></svg>
+    </button>
+  </footer>
+</div>
+
+<!-- ─────────────────────────────  New icon symbols  ───────────────────────────── -->
 <svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
   <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></symbol>
   <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4l10.5-10.5a2.8 2.8 0 0 0-4-4L4 16Z"/><path d="m13.5 6.5 4 4"/></symbol>
@@ -565,6 +1034,16 @@
   <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7.5V13M12 16.3h.01"/></symbol>
   <symbol id="i-check-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12.3 2.7 2.7 5.3-5.4"/></symbol>
   <symbol id="i-pin" viewBox="0 0 24 24"><path d="M9 3.5h6l-1 5 3.5 3.5H6.5L10 8.5Z"/><path d="M12 12v8.5"/></symbol>
+  <symbol id="i-forward" viewBox="0 0 24 24"><path d="M13 4.5 20 11l-7 6.5V14c-5 0-8 2-9.5 5.5C3.5 13 7 9 13 8.6Z"/></symbol>
+  <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 3.6 2.7 5.5 6 .9-4.4 4.2 1 6-5.3-2.9-5.3 2.9 1-6L3.3 10l6-.9Z"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-archive" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="4" rx="1.5"/><path d="M5 8.5V19a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 19V8.5M10 13h4"/></symbol>
+  <symbol id="i-ban" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m6 18 12-12"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3.5 12h17M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18Z"/></symbol>
+  <symbol id="i-user-plus" viewBox="0 0 24 24"><circle cx="10" cy="8.5" r="3.6"/><path d="M3.5 20a6.5 6.5 0 0 1 13 0M18 8v6M15 11h6"/></symbol>
+  <symbol id="i-user-minus" viewBox="0 0 24 24"><circle cx="10" cy="8.5" r="3.6"/><path d="M3.5 20a6.5 6.5 0 0 1 13 0M15 11h6"/></symbol>
+  <symbol id="i-text" viewBox="0 0 24 24"><path d="M5 6h14M12 6v13M9 19h6"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 6.5 12 6.5 21.5 12 21.5 12 18 17.5 12 17.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="2.8"/></symbol>
   <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7"/><path d="M20.5 4v4.5H16"/></symbol>
 </svg>
 
@@ -572,5 +1051,6 @@
 <script src="{{ asset('socket.io.min.js') }}"></script>
 <script src="{{ asset('calls.js') }}"></script>
 <script src="{{ asset('app.js') }}"></script>
+<script src="{{ asset('features.js') }}"></script>
 </body>
 </html>

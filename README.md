@@ -11,12 +11,21 @@ the JSON API and the uploaded files.
 
 - Account registration, login, "remember me", logout
 - Real-time messaging over Socket.IO (instant delivery, no refresh)
+- One-to-one chats and group chats (admins, add/remove members, invite links)
 - Typing indicators, sent / delivered / read receipts, unread counts
-- Replies, delete for me, delete for everyone, copy message text
+- Replies, edits, forwards, pins, stars, reactions, delete for me / everyone
+- Message search inside a conversation, jump-to-quoted-message
 - Images, video, audio and documents uploaded to the server and served back
+- In-conversation media gallery (photos, videos, audio, documents, links)
 - Automatic link detection with optional link previews (title, description, thumbnail)
 - Browser-native voice and video calls over WebRTC, signalled through Socket.IO
+- Group audio/video calls (full mesh, capped at a small number of peers)
+- Call history, call duration, mute, camera toggle, screen wake lock
+- Status updates (text and image) with viewers and 24-hour expiry
+- Contacts, favourites, blocking, per-chat mute and archive
+- Notification centre, desktop notifications and a soft in-app chime
 - Profiles (avatar, display name, bio), presence, last seen, "in a call" state
+- Privacy settings (last seen, online status, photo, about, status updates)
 - Light and dark themes, remembered per browser
 - Responsive layout for phone, tablet and desktop
 - JSON HTTP API designed to be reused by a future Android/mobile client
@@ -229,7 +238,8 @@ templates/
 static/
   style.css          design tokens, light/dark themes, all components
   app.js             chat client: rendering, socket events, composer, uploads
-  calls.js           WebRTC session handling and call UI
+  features.js        groups, status, contacts, calls list, notifications, settings
+  calls.js           WebRTC session handling, direct and group call UI
   auth.js            login/registration behaviour
   socket.io.min.js   vendored client (no CDN, works offline)
   logo.svg           brand mark
