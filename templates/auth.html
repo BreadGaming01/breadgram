@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>{{ 'Create your account' if mode == 'register' else 'Sign in' }} · Breadgram</title>
+<link rel="icon" href="{{ asset('favicon.svg') }}" type="image/svg+xml">
+<link rel="stylesheet" href="{{ asset('style.css') }}">
+<script>
+  (function () {
+    try {
+      var saved = localStorage.getItem('breadgram-theme');
+      if (saved === 'dark' || saved === 'light') document.documentElement.dataset.theme = saved;
+      else if (window.matchMedia('(prefers-color-scheme: dark)').matches) document.documentElement.dataset.theme = 'dark';
+    } catch (e) {}
+  })();
+</script>
+</head>
+<body class="auth-page">
+
+<button class="theme-toggle theme-toggle--floating" id="themeToggle" type="button" aria-label="Switch theme">
+  <svg class="icon" aria-hidden="true"><use href="#i-moon"></use></svg>
+</button>
+
+<main class="auth">
+  <section class="auth__brand" aria-label="About Breadgram">
+    <div class="brandmark">
+      <img src="{{ asset('logo.svg') }}" alt="" width="34" height="34">
+      <span>Breadgram</span>
+    </div>
+
+    <div class="auth__pitch">
+      <p class="eyebrow">Private messaging</p>
+      <h1>Conversations that<br>feel close.</h1>
+      <p class="lede">
+        A small, self-hosted messenger for the people you actually talk to.
+        Messages arrive instantly, calls happen in the browser, and your history
+        stays on your own server.
+      </p>
+
+      <ul class="auth__features">
+        <li>
+          <span class="feature-icon"><svg class="icon" aria-hidden="true"><use href="#i-bolt"></use></svg></span>
+          <div><strong>Instant delivery</strong><span>Socket-based messaging with read receipts.</span></div>
+        </li>
+        <li>
+          <span class="feature-icon"><svg class="icon" aria-hidden="true"><use href="#i-video"></use></svg></span>
+          <div><strong>Voice &amp; video calls</strong><span>Peer-to-peer over WebRTC, no plugins.</span></div>
+        </li>
+        <li>
+          <span class="feature-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></span>
+          <div><strong>Yours to keep</strong><span>JSON files and uploads on your own disk.</span></div>
+        </li>
+      </ul>
+    </div>
+
+    <p class="auth__meta">Self-hosted · Flask · WebRTC</p>
+  </section>
+
+  <section class="auth__panel">
+    <div class="auth__card">
+      <div class="auth__mobile-brand brandmark">
+        <img src="{{ asset('logo.svg') }}" alt="" width="30" height="30">
+        <span>Breadgram</span>
+      </div>
+
+      <header class="auth__head">
+        <h2>{{ 'Create your account' if mode == 'register' else 'Welcome back' }}</h2>
+        <p>{{ 'Takes a moment. Your profile can be changed later.' if mode == 'register' else 'Sign in to pick up where you left off.' }}</p>
+      </header>
+
+      <div class="alert" id="formAlert" role="alert" hidden></div>
+      {% if fatal %}<div class="alert alert--error" role="alert">{{ fatal }}</div>{% endif %}
+
+      {% if mode == 'register' %}
+      <form id="authForm" class="form" novalidate data-mode="register" autocomplete="on">
+        <div class="avatar-field">
+          <label class="avatar-picker" for="avatarInput" title="Add a profile picture">
+            <img id="avatarPreview" alt="" hidden>
+            <span class="avatar-picker__fallback" id="avatarFallback">
+              <svg class="icon" aria-hidden="true"><use href="#i-camera"></use></svg>
+            </span>
+          </label>
+          <div class="avatar-field__text">
+            <strong>Profile picture</strong>
+            <span>Optional · JPG, PNG, WEBP or GIF</span>
+          </div>
+          <input type="file" id="avatarInput" name="avatar" accept="image/jpeg,image/png,image/webp,image/gif" hidden>
+        </div>
+
+        <div class="field-row">
+          <div class="field">
+            <label for="username">Username</label>
+            <input id="username" name="username" type="text" autocomplete="username" spellcheck="false" required placeholder="e.g. maya.r">
+            <p class="field__error" data-error-for="username" hidden></p>
+          </div>
+          <div class="field">
+            <label for="display_name">Display name</label>
+            <input id="display_name" name="display_name" type="text" autocomplete="name" required placeholder="Maya Rivera">
+            <p class="field__error" data-error-for="display_name" hidden></p>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="email">Email address</label>
+          <input id="email" name="email" type="email" autocomplete="email" required placeholder="maya@example.com">
+          <p class="field__error" data-error-for="email" hidden></p>
+        </div>
+
+        <div class="field">
+          <label for="password">Password</label>
+          <div class="input-with-action">
+            <input id="password" name="password" type="password" autocomplete="new-password" required placeholder="At least 8 characters">
+            <button class="input-action" type="button" data-toggle-password="password" aria-label="Show password">
+              <svg class="icon" aria-hidden="true"><use href="#i-eye"></use></svg>
+            </button>
+          </div>
+          <p class="field__error" data-error-for="password" hidden></p>
+        </div>
+
+        <div class="field">
+          <label for="confirm_password">Confirm password</label>
+          <div class="input-with-action">
+            <input id="confirm_password" name="confirm_password" type="password" autocomplete="new-password" required placeholder="Repeat your password">
+            <button class="input-action" type="button" data-toggle-password="confirm_password" aria-label="Show password">
+              <svg class="icon" aria-hidden="true"><use href="#i-eye"></use></svg>
+            </button>
+          </div>
+          <p class="field__error" data-error-for="confirm_password" hidden></p>
+        </div>
+
+        <button class="btn btn--primary btn--block" type="submit" id="submitBtn">
+          <span class="btn__label">Create account</span>
+          <span class="spinner" hidden></span>
+        </button>
+      </form>
+
+      <p class="auth__switch">Already have an account? <a href="{{ url_for('login_page') }}">Sign in</a></p>
+      {% else %}
+      <form id="authForm" class="form" novalidate data-mode="login" autocomplete="on">
+        <div class="field">
+          <label for="identifier">Username or email</label>
+          <input id="identifier" name="identifier" type="text" autocomplete="username" required placeholder="maya.r or maya@example.com" spellcheck="false">
+          <p class="field__error" data-error-for="identifier" hidden></p>
+        </div>
+
+        <div class="field">
+          <label for="password">Password</label>
+          <div class="input-with-action">
+            <input id="password" name="password" type="password" autocomplete="current-password" required placeholder="Your password">
+            <button class="input-action" type="button" data-toggle-password="password" aria-label="Show password">
+              <svg class="icon" aria-hidden="true"><use href="#i-eye"></use></svg>
+            </button>
+          </div>
+          <p class="field__error" data-error-for="password" hidden></p>
+        </div>
+
+        <label class="checkbox">
+          <input type="checkbox" name="remember" id="remember" checked>
+          <span>Keep me signed in for 30 days</span>
+        </label>
+
+        <button class="btn btn--primary btn--block" type="submit" id="submitBtn">
+          <span class="btn__label">Sign in</span>
+          <span class="spinner" hidden></span>
+        </button>
+      </form>
+
+      <p class="auth__switch">New here? <a href="{{ url_for('register_page', force=1) }}">Create an account</a></p>
+      {% endif %}
+    </div>
+
+    <p class="auth__legal">By continuing you agree to keep this a kind place.</p>
+  </section>
+</main>
+
+<svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14.6A8.6 8.6 0 0 1 9.4 3.5a8.6 8.6 0 1 0 11.1 11.1Z"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"/></symbol>
+  <symbol id="i-camera" viewBox="0 0 24 24"><path d="M3 8.5A2.5 2.5 0 0 1 5.5 6h1.2a2 2 0 0 0 1.7-1l.3-.5a1.6 1.6 0 0 1 1.4-.8h3.8a1.6 1.6 0 0 1 1.4.8l.3.5a2 2 0 0 0 1.7 1h1.2A2.5 2.5 0 0 1 21 8.5v8A2.5 2.5 0 0 1 18.5 19h-13A2.5 2.5 0 0 1 3 16.5Z"/><circle cx="12" cy="12.5" r="3.2"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 4.5 13.5H11L10 22l8.5-11.5H12Z"/></symbol>
+  <symbol id="i-video" viewBox="0 0 24 24"><rect x="2.5" y="6" width="13" height="12" rx="2.5"/><path d="m15.5 11 5-2.6v7.2l-5-2.6Z"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 2.8 4.8 5.6v5.6c0 4.4 3 8.3 7.2 9.9 4.2-1.6 7.2-5.5 7.2-9.9V5.6Z"/><path d="m9 12 2.2 2.2L15.2 10"/></symbol>
+</svg>
+
+<script src="{{ asset('auth.js') }}"></script>
+</body>
+</html>

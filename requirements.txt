@@ -1,0 +1,9 @@
+# Breadgram — real-time messaging
+# Install with:  pip install -r requirements.txt
+
+Flask==3.0.3
+Flask-SocketIO==5.3.6
+python-socketio==5.11.3
+python-engineio==4.9.1
+simple-websocket==1.0.0   # enables native WebSocket transport (falls back to long-polling)
+requests==2.32.3          # optional link previews

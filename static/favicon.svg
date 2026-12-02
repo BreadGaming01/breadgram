@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Breadgram">
+  <defs>
+    <linearGradient id="bgGrad" x1="30" y1="250" x2="230" y2="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2CE8A8"/>
+      <stop offset="0.34" stop-color="#21C2EE"/>
+      <stop offset="0.66" stop-color="#5B84F8"/>
+      <stop offset="1" stop-color="#B44BF3"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="58" fill="#0B0F12"/>
+  <g transform="translate(28 24) scale(0.78)" fill="none" stroke="url(#bgGrad)" stroke-width="26" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M80 52V144"/>
+    <path d="M80 52h50a46 46 0 0 1 0 92H80"/>
+    <path d="M130 144a46 46 0 0 1 0 92H80v-24"/>
+    <path d="M104 74v48l38-24z" fill="url(#bgGrad)" stroke-width="12"/>
+  </g>
+</svg>

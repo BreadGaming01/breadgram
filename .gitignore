@@ -1,0 +1,20 @@
+__pycache__/
+*.py[cod]
+server.log
+*.log
+
+# Runtime data — recreated automatically on first start
+data/*.json
+data/*.lock
+data/.secret_key
+
+# User uploads
+uploads/files/*
+uploads/profiles/*
+!uploads/files/.gitkeep
+!uploads/profiles/.gitkeep
+
+# Local environment
+.venv/
+venv/
+.env
