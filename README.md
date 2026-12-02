@@ -187,7 +187,7 @@ token, returned by login, so a native client never needs cookies.
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| POST | `/api/auth/register` | `{username, display_name, email, password}` |
+| POST | `/api/auth/register` | `{username, display_name, email, password, confirm_password}` |
 | POST | `/api/auth/login` | `{identifier, password}` → `data.token` |
 | POST | `/api/auth/logout` | Bearer token |
 | GET | `/api/auth/me` | Current profile |
@@ -197,12 +197,12 @@ token, returned by login, so a native client never needs cookies.
 | GET | `/api/users/search?q=` | Find people to chat with |
 | GET | `/api/users/<id>` | Public profile |
 | GET | `/api/conversations` | Conversation list with last message and unread count |
-| POST | `/api/conversations` | `{peer_id}` → existing or new conversation |
+| POST | `/api/conversations` | `{user_id}` → existing or new conversation |
 | POST | `/api/conversations/<id>/mute` | Mute or unmute |
-| GET | `/api/messages?conversation_id=&before=` | Paged history |
-| POST | `/api/messages/send` | `{conversation_id, body, type}` |
+| GET | `/api/messages?conversation_id=&before=&limit=` | Paged history |
+| POST | `/api/messages/send` | `{conversation_id, content, type}` |
 | POST | `/api/messages/read` | Mark conversation read |
-| DELETE | `/api/messages/<id>` | `?scope=me\|everyone` |
+| DELETE | `/api/messages/<id>` | `?scope=me\|all` |
 | POST | `/api/upload` | multipart file → `{url, name, size, kind}` |
 | GET | `/api/calls` | Call history |
 | GET | `/api/link-preview?url=` | Preview metadata (server-side fetch, public hosts only) |
