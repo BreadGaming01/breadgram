@@ -63,12 +63,15 @@ except ImportError:  # pragma: no cover
 # --------------------------------------------------------------------------------------
 
 BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
-UPLOAD_DIR = BASE_DIR / "uploads"
+# Overridable so a test run (or a second instance) never touches real data.
+DATA_DIR = Path(os.environ.get("BREADGRAM_DATA_DIR") or (BASE_DIR / "data"))
+UPLOAD_DIR = Path(os.environ.get("BREADGRAM_UPLOAD_DIR") or (BASE_DIR / "uploads"))
 PROFILE_DIR = UPLOAD_DIR / "profiles"
 FILES_DIR = UPLOAD_DIR / "files"
+GROUP_AVATAR_DIR = UPLOAD_DIR / "group_profiles"
+STATUS_DIR = UPLOAD_DIR / "statuses"
 
-for directory in (DATA_DIR, UPLOAD_DIR, PROFILE_DIR, FILES_DIR):
+for directory in (DATA_DIR, UPLOAD_DIR, PROFILE_DIR, FILES_DIR, GROUP_AVATAR_DIR, STATUS_DIR):
     directory.mkdir(parents=True, exist_ok=True)
 
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "32")) * 1024 * 1024
@@ -77,6 +80,10 @@ MAX_MESSAGE_CHARS = 8000
 ONLINE_WINDOW_SECONDS = 45          # heartbeat freshness that still counts as "online"
 TOKEN_MAX_AGE = 60 * 60 * 24 * 30   # API / socket tokens live 30 days
 PAGE_SIZE = 40
+STATUS_TTL_SECONDS = 24 * 60 * 60
+GROUP_MAX_MEMBERS = 64
+REACTIONS = ("👍", "❤️", "😂", "😮", "😢", "🙏")
+PRIVACY_LEVELS = {"everyone", "contacts", "nobody"}
 
 IMAGE_EXT = {"jpg", "jpeg", "png", "webp", "gif"}
 VIDEO_EXT = {"mp4", "webm"}
@@ -217,6 +224,10 @@ conversations_store = JsonStore(DATA_DIR / "conversations.json", list)
 messages_store = JsonStore(DATA_DIR / "messages.json", list)
 calls_store = JsonStore(DATA_DIR / "calls.json", list)
 settings_store = JsonStore(DATA_DIR / "settings.json", lambda: {"version": 1, "link_previews": {}})
+groups_store = JsonStore(DATA_DIR / "groups.json", list)
+contacts_store = JsonStore(DATA_DIR / "contacts.json", lambda: {"contacts": [], "blocks": []})
+statuses_store = JsonStore(DATA_DIR / "statuses.json", list)
+notifications_store = JsonStore(DATA_DIR / "notifications.json", list)
 
 # Serialises operations that touch more than one store (send message + bump conversation).
 MULTI_STORE_LOCK = threading.RLock()
@@ -314,9 +325,115 @@ def is_online(user_id: str, user: dict | None = None) -> bool:
     return (datetime.now(timezone.utc) - last_active).total_seconds() < ONLINE_WINDOW_SECONDS
 
 
-def public_user(user: dict | None, private: bool = False) -> dict | None:
+def _viewer_id() -> str | None:
+    """The id of the signed-in user, or None outside a request context."""
+    try:
+        return getattr(g, "user_id", None)
+    except RuntimeError:
+        return None
+
+
+# --------------------------------------------------------------------------------------
+# Contacts, blocks and privacy
+# --------------------------------------------------------------------------------------
+
+DEFAULT_PRIVACY = {
+    "last_seen": "everyone",
+    "online": "everyone",
+    "avatar": "everyone",
+    "bio": "everyone",
+    "status": "contacts",
+    "read_receipts": True,
+}
+
+
+def privacy_settings(user: dict | None) -> dict:
+    merged = dict(DEFAULT_PRIVACY)
+    if user:
+        merged.update(user.get("privacy") or {})
+    return merged
+
+
+def _contact_rows() -> dict:
+    return contacts_store.read()
+
+
+def contact_ids(user_id: str) -> set[str]:
+    rows = _contact_rows()
+    return {r["user_id"] for r in rows.get("contacts", []) if r["owner_id"] == user_id}
+
+
+def blocked_ids(user_id: str) -> set[str]:
+    """People this user has blocked."""
+    rows = _contact_rows()
+    return {r["user_id"] for r in rows.get("blocks", []) if r["owner_id"] == user_id}
+
+
+def blocker_ids(user_id: str) -> set[str]:
+    """People who have blocked this user."""
+    rows = _contact_rows()
+    return {r["owner_id"] for r in rows.get("blocks", []) if r["user_id"] == user_id}
+
+
+def is_blocked_between(a: str, b: str) -> bool:
+    rows = _contact_rows()
+    for row in rows.get("blocks", []):
+        if (row["owner_id"] == a and row["user_id"] == b) or (row["owner_id"] == b and row["user_id"] == a):
+            return True
+    return False
+
+
+def add_contact(owner_id: str, user_id: str) -> bool:
+    if owner_id == user_id:
+        return False
+    with contacts_store.transaction() as rows:
+        rows.setdefault("contacts", [])
+        if any(r["owner_id"] == owner_id and r["user_id"] == user_id for r in rows["contacts"]):
+            return False
+        rows["contacts"].append({"owner_id": owner_id, "user_id": user_id, "created_at": now_iso()})
+    return True
+
+
+def remove_contact(owner_id: str, user_id: str) -> bool:
+    with contacts_store.transaction() as rows:
+        before = len(rows.get("contacts", []))
+        rows["contacts"] = [
+            r for r in rows.get("contacts", []) if not (r["owner_id"] == owner_id and r["user_id"] == user_id)
+        ]
+        return len(rows["contacts"]) != before
+
+
+def set_block(owner_id: str, user_id: str, blocked: bool) -> bool:
+    if owner_id == user_id:
+        return False
+    with contacts_store.transaction() as rows:
+        rows.setdefault("blocks", [])
+        existing = [r for r in rows["blocks"] if r["owner_id"] == owner_id and r["user_id"] == user_id]
+        if blocked and not existing:
+            rows["blocks"].append({"owner_id": owner_id, "user_id": user_id, "created_at": now_iso()})
+        elif not blocked and existing:
+            rows["blocks"] = [r for r in rows["blocks"] if not (r["owner_id"] == owner_id and r["user_id"] == user_id)]
+        else:
+            return False
+    return True
+
+
+def privacy_allows(owner: dict, viewer_id: str | None, field: str) -> bool:
+    """Decide whether `viewer_id` may see `field` of `owner`'s profile."""
+    if not viewer_id or viewer_id == owner["id"]:
+        return True
+    level = privacy_settings(owner).get(field, "everyone")
+    if level == "everyone":
+        return True
+    if level == "nobody":
+        return False
+    return viewer_id in contact_ids(owner["id"])
+
+
+def public_user(user: dict | None, private: bool = False, viewer_id: str | None = None) -> dict | None:
     if not user:
         return None
+    viewer = viewer_id if viewer_id is not None else _viewer_id()
     data = {
         "id": user["id"],
         "username": user["username"],
@@ -327,12 +444,27 @@ def public_user(user: dict | None, private: bool = False) -> dict | None:
         "last_seen": user.get("last_seen"),
         "in_call": user["id"] in _user_calls,
         "created_at": user.get("created_at"),
+        "contact": False,
+        "blocked": False,
     }
+    if viewer and viewer != user["id"] and not private:
+        data["contact"] = viewer in contact_ids(user["id"])
+        data["blocked"] = user["id"] in blocked_ids(viewer)
+        if not privacy_allows(user, viewer, "avatar"):
+            data["avatar_url"] = None
+        if not privacy_allows(user, viewer, "bio"):
+            data["bio"] = ""
+        if not privacy_allows(user, viewer, "online"):
+            data["online"] = False
+        if not privacy_allows(user, viewer, "last_seen"):
+            data["last_seen"] = None
     if private:
         # Only ever returned to the account owner, never to other users.
         data["email"] = user.get("email", "")
         data["notifications"] = user.get("notifications", {"desktop": True, "sound": True})
         data["theme"] = user.get("theme", "light")
+        data["privacy"] = privacy_settings(user)
+        data["blocked_ids"] = sorted(blocked_ids(user["id"]))
     return data
 
 
@@ -391,6 +523,8 @@ def message_snippet(msg: dict | None) -> str:
         return "Video"
     if mtype == "audio":
         return "Voice message"
+    if mtype == "system":
+        return msg.get("content", "")
     if mtype == "file":
         att = msg.get("attachment") or {}
         return att.get("original_name") or "Document"
@@ -402,38 +536,85 @@ def message_index() -> dict[str, dict]:
     return {m["id"]: m for m in messages_store.read()}
 
 
+def message_expired(msg: dict) -> bool:
+    expires = msg.get("expires_at")
+    if not expires:
+        return False
+    moment = parse_iso(expires)
+    return bool(moment) and moment <= datetime.now(timezone.utc)
+
+
+def reaction_summary(msg: dict, viewer_id: str) -> list[dict]:
+    reactions = msg.get("reactions") or {}
+    out = []
+    for emoji, users in reactions.items():
+        if not users:
+            continue
+        out.append({"emoji": emoji, "count": len(users), "mine": viewer_id in users, "users": list(users)})
+    out.sort(key=lambda r: (-r["count"], r["emoji"]))
+    return out
+
+
 def serialize_message(
     msg: dict,
     viewer_id: str,
     by_id: dict[str, dict] | None = None,
     index: dict[str, dict] | None = None,
+    group: dict | None = None,
 ) -> dict:
     by_id = by_id or {}
     hidden = viewer_id in (msg.get("deleted_for") or [])
     deleted_for_all = bool(msg.get("deleted_for_all"))
+    sender = by_id.get(msg["sender_id"]) or {}
+    readers = [uid for uid in (msg.get("read_by") or []) if uid != msg["sender_id"]]
+    if group is not None:
+        others = [p for p in group.get("participants", []) if p != msg["sender_id"]]
+        if readers and len(readers) >= len(others):
+            status = "read"
+        elif readers or msg.get("delivered_to"):
+            status = "delivered"
+        else:
+            status = "sent"
+    else:
+        status = msg.get("status", "sent")
+
     payload = {
         "id": msg["id"],
         "conversation_id": msg["conversation_id"],
         "sender_id": msg["sender_id"],
+        "sender": {
+            "id": msg["sender_id"],
+            "display_name": sender.get("display_name") or sender.get("username") or "Unknown",
+            "username": sender.get("username", ""),
+            "avatar_url": avatar_url(sender) if sender else None,
+        },
         "mine": msg["sender_id"] == viewer_id,
         "type": msg.get("type", "text"),
         "content": "" if deleted_for_all else msg.get("content", ""),
         "attachment": None if deleted_for_all else msg.get("attachment"),
-        "status": msg.get("status", "sent"),
+        "status": status,
         "created_at": msg["created_at"],
         "deleted": deleted_for_all,
         "hidden": hidden,
         "reply_to": None,
         "client_id": msg.get("client_id"),
+        "reactions": [] if deleted_for_all else reaction_summary(msg, viewer_id),
+        "edited_at": msg.get("edited_at"),
+        "pinned": bool(msg.get("pinned")),
+        "pinned_at": msg.get("pinned_at"),
+        "starred": viewer_id in (msg.get("starred_by") or []),
+        "forwarded": bool(msg.get("forwarded_from")),
+        "read_count": len(readers),
+        "expires_at": msg.get("expires_at"),
     }
     reply_id = msg.get("reply_to")
     if reply_id:
         target = (index or {}).get(reply_id) or _find_message(reply_id)
         if target:
-            sender = by_id.get(target["sender_id"])
+            sender_name = (by_id.get(target["sender_id"]) or {}).get("display_name", "Unknown")
             payload["reply_to"] = {
                 "id": target["id"],
-                "sender_name": (sender or {}).get("display_name", "Unknown"),
+                "sender_name": sender_name,
                 "snippet": message_snippet(target),
                 "type": target.get("type", "text"),
                 "deleted": bool(target.get("deleted_for_all")),
@@ -451,8 +632,71 @@ def _find_message(message_id: str) -> dict | None:
 def group_messages_by_conversation() -> dict[str, list[dict]]:
     grouped: dict[str, list[dict]] = defaultdict(list)
     for msg in messages_store.read():
-        grouped[msg["conversation_id"]].append(msg)
+        if not message_expired(msg):
+            grouped[msg["conversation_id"]].append(msg)
     return grouped
+
+
+# --------------------------------------------------------------------------------------
+# Groups
+# --------------------------------------------------------------------------------------
+
+
+def all_groups() -> list[dict]:
+    return [g for g in groups_store.read() if not g.get("deleted")]
+
+
+def find_group(group_id: str | None) -> dict | None:
+    if not group_id:
+        return None
+    for group in groups_store.read():
+        if group["id"] == group_id and not group.get("deleted"):
+            return group
+    return None
+
+
+def group_by_conversation(conversation_id: str | None) -> dict | None:
+    if not conversation_id:
+        return None
+    for group in groups_store.read():
+        if group.get("conversation_id") == conversation_id and not group.get("deleted"):
+            return group
+    return None
+
+
+def group_admins(group: dict) -> set[str]:
+    return set(group.get("admins") or []) | {group["creator_id"]}
+
+
+def is_group_admin(group: dict | None, user_id: str) -> bool:
+    return bool(group) and user_id in group_admins(group)
+
+
+def group_avatar_url(group: dict | None) -> str | None:
+    if not group:
+        return None
+    name = group.get("avatar")
+    return f"/uploads/group_profiles/{name}" if name else None
+
+
+def serialize_group(group: dict, viewer_id: str, by_id: dict[str, dict], conv: dict | None = None) -> dict:
+    participants = (conv or find_conversation(group["conversation_id"]) or {}).get("participants", [])
+    admins = group_admins(group)
+    return {
+        "id": group["id"],
+        "conversation_id": group["conversation_id"],
+        "name": group["name"],
+        "description": group.get("description", ""),
+        "avatar_url": group_avatar_url(group),
+        "creator_id": group["creator_id"],
+        "admins": sorted(admins),
+        "created_at": group.get("created_at"),
+        "member_count": len(participants),
+        "is_admin": viewer_id in admins,
+        "is_creator": viewer_id == group["creator_id"],
+        "join_token": group.get("join_token") if viewer_id in admins else None,
+        "members": [public_user(by_id.get(pid), viewer_id=viewer_id) for pid in participants if pid in by_id],
+    }
 
 
 def conversation_summary(
@@ -462,22 +706,46 @@ def conversation_summary(
     grouped,
     index: dict[str, dict] | None = None,
 ) -> dict:
-    peer_id = next((p for p in conv["participants"] if p != viewer_id), None)
+    is_group = conv.get("type") == "group"
+    group = group_by_conversation(conv["id"]) if is_group else None
+    peer_id = None if is_group else next((p for p in conv["participants"] if p != viewer_id), None)
     peer = by_id.get(peer_id) if peer_id else None
+
     history = grouped.get(conv["id"], [])
-    visible = [m for m in history if viewer_id not in (m.get("deleted_for") or [])]
+    cleared_at = parse_iso((conv.get("cleared") or {}).get(viewer_id))
+    visible = [
+        m for m in history
+        if viewer_id not in (m.get("deleted_for") or [])
+        and (not cleared_at or (parse_iso(m["created_at"]) or cleared_at) > cleared_at)
+    ]
     last = visible[-1] if visible else None
-    return {
+
+    if is_group and group:
+        title = group["name"]
+        avatar = group_avatar_url(group)
+    else:
+        title = (peer or {}).get("display_name") or (peer or {}).get("username") or "Unknown"
+        avatar = avatar_url(peer) if peer else None
+
+    summary = {
         "id": conv["id"],
         "type": conv.get("type", "direct"),
-        "peer": public_user(peer),
-        "last_message": serialize_message(last, viewer_id, by_id, index) if last else None,
+        "peer": public_user(peer, viewer_id=viewer_id),
+        "title": title,
+        "avatar_url": avatar,
+        "last_message": serialize_message(last, viewer_id, by_id, index, group) if last else None,
+        "last_sender_name": ((by_id.get(last["sender_id"]) or {}).get("display_name") if last else None),
         "unread": conv.get("unread", {}).get(viewer_id, 0),
         "updated_at": conv.get("updated_at", conv.get("created_at")),
         "created_at": conv.get("created_at"),
         "muted": viewer_id in conv.get("muted", []),
         "pinned": viewer_id in conv.get("pinned", []),
+        "archived": viewer_id in conv.get("archived", []),
+        "disappearing": conv.get("disappearing") or 0,
     }
+    if is_group and group:
+        summary["group"] = serialize_group(group, viewer_id, by_id, conv)
+    return summary
 
 
 def ensure_conversation(user_a: str, user_b: str) -> dict:
@@ -494,6 +762,9 @@ def ensure_conversation(user_a: str, user_b: str) -> dict:
         "read_at": {},
         "muted": [],
         "pinned": [],
+        "archived": [],
+        "cleared": {},
+        "disappearing": 0,
     }
     with conversations_store.transaction() as conversations:
         conversations.append(conv)
@@ -516,9 +787,15 @@ def send_message_core(sender_id: str, payload: dict) -> tuple[dict | None, dict 
     if not is_participant(conv, sender_id):
         return None, None, "Conversation not found"
 
-    peer_id = next((p for p in conv["participants"] if p != sender_id), None)
+    is_group = conv.get("type") == "group"
+    others = [p for p in conv["participants"] if p != sender_id]
+    if not is_group and others and is_blocked_between(sender_id, others[0]):
+        return None, None, "This conversation is unavailable."
+
     msg_type = payload.get("type") or "text"
-    if msg_type not in {"text", "image", "video", "audio", "file"}:
+    if msg_type not in {"text", "image", "video", "audio", "file", "system"}:
+        return None, None, "Unsupported message type"
+    if msg_type == "system" and not payload.get("_system"):
         return None, None, "Unsupported message type"
 
     content = clean_text(payload.get("content"), MAX_MESSAGE_CHARS)
@@ -526,7 +803,7 @@ def send_message_core(sender_id: str, payload: dict) -> tuple[dict | None, dict 
 
     if msg_type == "text" and not content:
         return None, None, "Message is empty"
-    if msg_type != "text":
+    if msg_type in {"image", "video", "audio", "file"}:
         if not isinstance(attachment, dict):
             return None, None, "Missing attachment"
         attachment = validate_attachment(attachment, msg_type)
@@ -542,6 +819,10 @@ def send_message_core(sender_id: str, payload: dict) -> tuple[dict | None, dict 
             reply_to = None
 
     client_id = clean_text(payload.get("client_id"), 64) or None
+    ttl = int(conv.get("disappearing") or 0)
+    expires_at = None
+    if ttl > 0 and msg_type != "system":
+        expires_at = (datetime.now(timezone.utc) + timedelta(seconds=ttl)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
     with MULTI_STORE_LOCK:
         # Idempotency: a retried send with the same client_id must not duplicate.
@@ -562,16 +843,33 @@ def send_message_core(sender_id: str, payload: dict) -> tuple[dict | None, dict 
             "created_at": now_iso(),
             "deleted_for": [],
             "deleted_for_all": False,
+            "reactions": {},
+            "read_by": [sender_id],
+            "starred_by": [],
+            "pinned": False,
             "client_id": client_id,
+            "expires_at": expires_at,
         }
         with messages_store.transaction() as messages:
             messages.append(message)
         with conversations_store.transaction() as conversations:
             conv = _touch_conversation(conversations, conversation_id)
-            if conv is not None and peer_id:
+            if conv is not None:
                 unread = conv.setdefault("unread", {})
-                unread[peer_id] = int(unread.get(peer_id, 0)) + 1
+                for participant in others:
+                    unread[participant] = int(unread.get(participant, 0)) + 1
     return message, conv, None
+
+
+def post_system_message(conversation_id: str, actor_id: str, text: str) -> dict | None:
+    message, conv, error = send_message_core(
+        actor_id,
+        {"conversation_id": conversation_id, "type": "system", "content": text, "_system": True},
+    )
+    if error or not message:
+        return None
+    broadcast_message(message, conv)
+    return message
 
 
 def validate_attachment(attachment: dict, msg_type: str) -> dict | None:
@@ -587,7 +885,7 @@ def validate_attachment(attachment: dict, msg_type: str) -> dict | None:
     if ext not in allowed:
         return None
     mime = attachment.get("mime") or mimetypes.guess_type(filename)[0] or "application/octet-stream"
-    return {
+    meta = {
         "filename": filename,
         "url": f"/uploads/files/{filename}",
         "original_name": clean_text(attachment.get("original_name"), 200) or filename,
@@ -595,17 +893,24 @@ def validate_attachment(attachment: dict, msg_type: str) -> dict | None:
         "size": int(path.stat().st_size),
         "kind": msg_type,
     }
+    if msg_type == "audio":
+        with contextlib.suppress(TypeError, ValueError):
+            meta["duration"] = max(0.0, float(attachment.get("duration") or 0))
+        with contextlib.suppress(TypeError, ValueError):
+            meta["waveform"] = [max(0, min(100, int(v))) for v in (attachment.get("waveform") or [])][:64]
+    return meta
 
 
 def broadcast_message(message: dict, conv: dict) -> None:
     by_id = users_by_id()
     grouped = group_messages_by_conversation()
     index = {m["id"]: m for m in messages_store.read()}
+    group = group_by_conversation(conv["id"]) if conv.get("type") == "group" else None
     for participant in conv["participants"]:
         socketio.emit(
             "message:new",
             {
-                "message": serialize_message(message, participant, by_id, index),
+                "message": serialize_message(message, participant, by_id, index, group),
                 "conversation": conversation_summary(conv, participant, by_id, grouped, index),
             },
             room=f"user:{participant}",
@@ -619,14 +924,17 @@ def mark_delivered(message_ids: list[str], viewer_id: str) -> list[dict]:
         return changed
     with messages_store.transaction() as messages:
         for msg in messages:
-            if msg["id"] in message_ids and msg["sender_id"] != viewer_id and msg.get("status") == "sent":
-                msg["status"] = "delivered"
-                changed.append(msg)
-    by_id = users_by_id()
+            if msg["id"] in message_ids and msg["sender_id"] != viewer_id:
+                delivered = msg.setdefault("delivered_to", [])
+                if viewer_id not in delivered:
+                    delivered.append(viewer_id)
+                    changed.append(msg)
+                if msg.get("status") == "sent":
+                    msg["status"] = "delivered"
     for msg in changed:
         socketio.emit(
             "message:status",
-            {"conversation_id": msg["conversation_id"], "message_ids": [msg["id"]], "status": "delivered"},
+            {"conversation_id": msg["conversation_id"], "message_ids": [msg["id"]], "status": msg.get("status", "delivered")},
             room=f"user:{msg['sender_id']}",
         )
     return changed
@@ -825,17 +1133,35 @@ def chat_page():
                 "credential": os.environ.get("TURN_CREDENTIAL", ""),
             }
         )
+    contacts = [
+        public_user(get_user(uid), viewer_id=user["id"])
+        for uid in sorted(contact_ids(user["id"]))
+        if get_user(uid)
+    ]
     bootstrap = {
         "user": public_user(user, private=True),
         "token": make_token(user["id"]),
+        "contacts": [c for c in contacts if c],
         "config": {
             "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
             "max_message_chars": MAX_MESSAGE_CHARS,
             "ice_servers": ice_servers,
             "page_size": PAGE_SIZE,
+            "reactions": list(REACTIONS),
+            "status_ttl_hours": STATUS_TTL_SECONDS // 3600,
+            "group_max_members": GROUP_MAX_MEMBERS,
+            "invite_token": clean_text(request.args.get("invite"), 64) or None,
         },
     }
     return render_template("chat.html", bootstrap=bootstrap)
+
+
+@app.route("/join/<token>")
+def join_page(token):
+    """Invite links land here; the app joins the group once signed in."""
+    if not session.get("user_id"):
+        return redirect(url_for("login_page", next="/join/" + clean_text(token, 64)))
+    return redirect(url_for("chat_page", invite=clean_text(token, 64)))
 
 
 @app.route("/uploads/<path:filename>")
@@ -1020,12 +1346,30 @@ def api_user_detail(user_id):
                 shared_media.append(serialize_message(msg, g.user_id, by_id))
             elif msg.get("type") == "file" and msg.get("attachment"):
                 shared_docs.append(serialize_message(msg, g.user_id, by_id))
+    shared_groups = []
+    for record in conversations_store.read():
+        if record.get("type") != "group":
+            continue
+        if g.user_id in record["participants"] and user_id in record["participants"]:
+            group = group_by_conversation(record["id"])
+            if group:
+                shared_groups.append({
+                    "id": group["id"],
+                    "conversation_id": record["id"],
+                    "name": group["name"],
+                    "avatar_url": group_avatar_url(group),
+                    "member_count": len(record["participants"]),
+                })
     return ok(
         {
-            "user": public_user(user),
+            "user": public_user(user, viewer_id=g.user_id),
             "conversation_id": conv["id"] if conv else None,
             "shared_media": list(reversed(shared_media))[:24],
             "shared_documents": list(reversed(shared_docs))[:24],
+            "shared_groups": shared_groups,
+            "contact": user_id in contact_ids(g.user_id),
+            "blocked": user_id in blocked_ids(g.user_id),
+            "blocked_by_them": user_id in blocker_ids(g.user_id),
         }
     )
 
@@ -1173,6 +1517,8 @@ def api_create_conversation():
         return fail("Pick someone to chat with.", 422, "invalid_peer")
     if not get_user(peer_id):
         return fail("User not found", 404, "not_found")
+    if is_blocked_between(g.user_id, peer_id):
+        return fail("This person is not available to message.", 403, "blocked")
 
     conv = ensure_conversation(g.user_id, peer_id)
     by_id = users_by_id()
@@ -1386,17 +1732,20 @@ def api_upload():
 @login_required
 def api_calls():
     by_id = users_by_id()
-    history = [
-        record
-        for record in calls_store.read()
-        if g.user_id in (record.get("caller_id"), record.get("callee_id"))
-    ]
+    cleared = parse_iso((settings_store.read().get("calls_cleared") or {}).get(g.user_id))
+    history = []
+    for record in calls_store.read():
+        involved = (
+            g.user_id in (record.get("caller_id"), record.get("callee_id"))
+            or g.user_id in (record.get("participants") or [])
+        )
+        if not involved:
+            continue
+        if cleared and (parse_iso(record.get("started_at")) or cleared) <= cleared:
+            continue
+        history.append(record)
     history.sort(key=lambda r: r.get("started_at") or "", reverse=True)
-    items = []
-    for record in history[:40]:
-        peer_id = record["callee_id"] if record["caller_id"] == g.user_id else record["caller_id"]
-        items.append({**record, "peer": public_user(by_id.get(peer_id))})
-    return ok({"calls": items})
+    return ok({"calls": [serialize_call(r, g.user_id, by_id) for r in history[:60]]})
 
 
 @app.route("/api/calls", methods=["POST"])
@@ -1675,6 +2024,20 @@ def on_disconnect(reason=None):
         broadcast_presence(peer)
 
     if last:
+        with _group_calls_lock:
+            gcall_id = _user_group_call.get(user_id)
+            gcall = _group_calls.get(gcall_id) if gcall_id else None
+            if gcall and user_id in gcall["participants"]:
+                gcall["participants"].pop(user_id, None)
+                _user_group_call.pop(user_id, None)
+                remaining = list(gcall["participants"])
+        if gcall:
+            for uid in remaining:
+                socketio.emit("groupcall:peer-left", {"call_id": gcall_id, "user_id": user_id}, room=f"user:{uid}")
+            if remaining:
+                _broadcast_group_call(gcall)
+            else:
+                _close_group_call(gcall_id, "ended")
         go_offline(user_id)
         broadcast_presence(user_id)
 
@@ -1693,13 +2056,16 @@ def on_typing_start(data):
     conv = find_conversation((data or {}).get("conversation_id"))
     if not user_id or not is_participant(conv, user_id):
         return
-    peer_id = next((p for p in conv["participants"] if p != user_id), None)
-    if peer_id:
-        socketio.emit(
-            "typing",
-            {"conversation_id": conv["id"], "user_id": user_id, "typing": True},
-            room=f"user:{peer_id}",
-        )
+    user = get_user(user_id) or {}
+    payload = {
+        "conversation_id": conv["id"],
+        "user_id": user_id,
+        "display_name": user.get("display_name") or user.get("username"),
+        "typing": True,
+    }
+    for participant in conv["participants"]:
+        if participant != user_id:
+            socketio.emit("typing", payload, room=f"user:{participant}")
 
 
 @socketio.on("typing:stop")
@@ -1708,13 +2074,16 @@ def on_typing_stop(data):
     conv = find_conversation((data or {}).get("conversation_id"))
     if not user_id or not is_participant(conv, user_id):
         return
-    peer_id = next((p for p in conv["participants"] if p != user_id), None)
-    if peer_id:
-        socketio.emit(
-            "typing",
-            {"conversation_id": conv["id"], "user_id": user_id, "typing": False},
-            room=f"user:{peer_id}",
-        )
+    user = get_user(user_id) or {}
+    payload = {
+        "conversation_id": conv["id"],
+        "user_id": user_id,
+        "display_name": user.get("display_name") or user.get("username"),
+        "typing": False,
+    }
+    for participant in conv["participants"]:
+        if participant != user_id:
+            socketio.emit("typing", payload, room=f"user:{participant}")
 
 
 @socketio.on("message:send")
@@ -1747,8 +2116,12 @@ def on_conversation_read(data):
     conv = find_conversation(conversation_id)
     if not is_participant(conv, user_id):
         return
-    peer_id = next((p for p in conv["participants"] if p != user_id), None)
-    read_ids = []
+
+    reader = get_user(user_id) or {}
+    send_receipts = bool(privacy_settings(reader).get("read_receipts", True))
+    is_group = conv.get("type") == "group"
+    by_sender: dict[str, list[str]] = defaultdict(list)
+
     with MULTI_STORE_LOCK:
         with conversations_store.transaction() as conversations:
             for record in conversations:
@@ -1758,20 +2131,38 @@ def on_conversation_read(data):
                     break
         with messages_store.transaction() as messages:
             for msg in messages:
-                if msg["conversation_id"] == conversation_id and msg["sender_id"] != user_id and msg.get("status") != "read":
+                if msg["conversation_id"] != conversation_id or msg["sender_id"] == user_id:
+                    continue
+                if message_expired(msg) or msg.get("deleted_for_all"):
+                    continue
+                readers = msg.setdefault("read_by", [])
+                if user_id in readers:
+                    continue
+                readers.append(user_id)
+                if not is_group:
                     msg["status"] = "read"
-                    read_ids.append(msg["id"])
-    if read_ids and peer_id:
-        socketio.emit(
-            "message:status",
-            {"conversation_id": conversation_id, "message_ids": read_ids, "status": "read"},
-            room=f"user:{peer_id}",
-        )
-        socketio.emit(
-            "read:receipt",
-            {"conversation_id": conversation_id, "user_id": user_id, "read_at": now_iso()},
-            room=f"user:{peer_id}",
-        )
+                by_sender[msg["sender_id"]].append(msg["id"])
+
+    if send_receipts:
+        for sender_id, ids in by_sender.items():
+            socketio.emit(
+                "read:receipt",
+                {
+                    "conversation_id": conversation_id,
+                    "user_id": user_id,
+                    "display_name": reader.get("display_name") or reader.get("username"),
+                    "message_ids": ids,
+                    "group": is_group,
+                    "read_at": now_iso(),
+                },
+                room=f"user:{sender_id}",
+            )
+            if not is_group:
+                socketio.emit(
+                    "message:status",
+                    {"conversation_id": conversation_id, "message_ids": ids, "status": "read"},
+                    room=f"user:{sender_id}",
+                )
 
 
 # --------------------------------------------------------------------------------------
@@ -1795,6 +2186,9 @@ def on_call_invite(data):
 
     if not peer_id or not get_user(peer_id) or not is_participant(conv, user_id) or peer_id not in conv["participants"]:
         emit("call:failed", {"reason": "invalid"})
+        return
+    if is_blocked_between(user_id, peer_id):
+        emit("call:failed", {"reason": "unavailable"})
         return
 
     with _calls_lock:
@@ -1920,6 +2314,1314 @@ def on_call_signal(data):
 @socketio.on_error_default
 def on_socket_error(exc):  # pragma: no cover - defensive
     log.exception("Socket handler error: %s", exc)
+
+
+# --------------------------------------------------------------------------------------
+# Notifications
+# --------------------------------------------------------------------------------------
+
+NOTIFICATION_KINDS = {
+    "message", "group_message", "call", "missed_call", "group_call",
+    "status_reply", "group_member", "group_admin", "system",
+}
+
+
+def notify(user_id: str, kind: str, title: str, body: str = "", data: dict | None = None) -> dict:
+    record = {
+        "id": new_id("ntf"),
+        "user_id": user_id,
+        "kind": kind if kind in NOTIFICATION_KINDS else "system",
+        "title": title,
+        "body": body[:240],
+        "data": data or {},
+        "created_at": now_iso(),
+        "read": False,
+    }
+    with notifications_store.transaction() as items:
+        items.append(record)
+        mine = [i for i in items if i["user_id"] == user_id]
+        if len(mine) > 200:
+            keep = {i["id"] for i in mine[-200:]}
+            items[:] = [i for i in items if i["user_id"] != user_id or i["id"] in keep]
+    socketio.emit("notification", record, room=f"user:{user_id}")
+    return record
+
+
+def serialize_notification(record: dict) -> dict:
+    return dict(record)
+
+
+@app.route("/api/notifications")
+@login_required
+def api_notifications():
+    items = [n for n in notifications_store.read() if n["user_id"] == g.user_id]
+    items.sort(key=lambda n: n["created_at"], reverse=True)
+    unread = sum(1 for n in items if not n.get("read"))
+    return ok({"notifications": [serialize_notification(n) for n in items[:60]], "unread": unread})
+
+
+@app.route("/api/notifications/read", methods=["POST"])
+@login_required
+def api_notifications_read():
+    ids = {clean_text(i, 64) for i in ((request.get_json(silent=True) or {}).get("ids") or [])}
+    with notifications_store.transaction() as items:
+        for item in items:
+            if item["user_id"] == g.user_id and (not ids or item["id"] in ids):
+                item["read"] = True
+    return ok({"cleared": True})
+
+
+# --------------------------------------------------------------------------------------
+# Message actions: react, edit, forward, pin, star, search
+# --------------------------------------------------------------------------------------
+
+
+def _message_for(user_id: str, message_id: str) -> tuple[dict | None, dict | None, str | None]:
+    msg = _find_message(clean_text(message_id, 64))
+    if not msg:
+        return None, None, "Message not found"
+    conv = find_conversation(msg["conversation_id"])
+    if not is_participant(conv, user_id):
+        return None, None, "Message not found"
+    if message_expired(msg) or msg.get("deleted_for_all"):
+        return None, None, "Message is no longer available"
+    return msg, conv, None
+
+
+def _emit_message_update(conv: dict, message: dict) -> None:
+    by_id = users_by_id()
+    index = {m["id"]: m for m in messages_store.read()}
+    group = group_by_conversation(conv["id"]) if conv.get("type") == "group" else None
+    for participant in conv["participants"]:
+        socketio.emit(
+            "message:update",
+            {"message": serialize_message(message, participant, by_id, index, group)},
+            room=f"user:{participant}",
+        )
+
+
+@app.route("/api/messages/<message_id>/reaction", methods=["POST"])
+@login_required
+def api_message_reaction(message_id):
+    emoji = (request.get_json(silent=True) or {}).get("emoji")
+    if emoji not in REACTIONS:
+        return fail("Unsupported reaction", 422, "invalid_reaction")
+    msg, conv, error = _message_for(g.user_id, message_id)
+    if error:
+        return fail(error, 404, "not_found")
+    with messages_store.transaction() as messages:
+        for record in messages:
+            if record["id"] == msg["id"]:
+                reactions = record.setdefault("reactions", {})
+                users = reactions.setdefault(emoji, [])
+                if g.user_id in users:
+                    users.remove(g.user_id)
+                else:
+                    users.append(g.user_id)
+                if not users:
+                    reactions.pop(emoji, None)
+                record["reactions"] = {k: v for k, v in reactions.items() if v}
+                msg = record
+                break
+    _emit_message_update(conv, msg)
+    return ok({"message_id": msg["id"], "reactions": reaction_summary(msg, g.user_id)})
+
+
+@app.route("/api/messages/<message_id>", methods=["PATCH"])
+@login_required
+def api_message_edit(message_id):
+    content = clean_text((request.get_json(silent=True) or {}).get("content"), MAX_MESSAGE_CHARS)
+    if not content:
+        return fail("Message is empty", 422, "empty")
+    msg, conv, error = _message_for(g.user_id, message_id)
+    if error:
+        return fail(error, 404, "not_found")
+    if msg["sender_id"] != g.user_id:
+        return fail("You can only edit your own messages", 403, "forbidden")
+    if msg.get("type") != "text":
+        return fail("Only text messages can be edited", 422, "unsupported")
+    with messages_store.transaction() as messages:
+        for record in messages:
+            if record["id"] == msg["id"]:
+                record["content"] = content
+                record["edited_at"] = now_iso()
+                msg = record
+                break
+    _emit_message_update(conv, msg)
+    return ok({"message": serialize_message(msg, g.user_id, users_by_id())})
+
+
+@app.route("/api/messages/<message_id>/pin", methods=["POST"])
+@login_required
+def api_message_pin(message_id):
+    pinned = bool((request.get_json(silent=True) or {}).get("pinned", True))
+    msg, conv, error = _message_for(g.user_id, message_id)
+    if error:
+        return fail(error, 404, "not_found")
+    group = group_by_conversation(conv["id"])
+    if group is not None and not is_group_admin(group, g.user_id):
+        return fail("Only group admins can pin messages", 403, "forbidden")
+    with messages_store.transaction() as messages:
+        for record in messages:
+            if record["id"] == msg["id"]:
+                record["pinned"] = pinned
+                record["pinned_at"] = now_iso() if pinned else None
+                record["pinned_by"] = g.user_id if pinned else None
+                msg = record
+                break
+    _emit_message_update(conv, msg)
+    return ok({"message_id": msg["id"], "pinned": msg["pinned"]})
+
+
+@app.route("/api/messages/<message_id>/star", methods=["POST"])
+@login_required
+def api_message_star(message_id):
+    starred = bool((request.get_json(silent=True) or {}).get("starred", True))
+    msg, conv, error = _message_for(g.user_id, message_id)
+    if error:
+        return fail(error, 404, "not_found")
+    with messages_store.transaction() as messages:
+        for record in messages:
+            if record["id"] == msg["id"]:
+                holders = record.setdefault("starred_by", [])
+                if starred and g.user_id not in holders:
+                    holders.append(g.user_id)
+                elif not starred and g.user_id in holders:
+                    holders.remove(g.user_id)
+                msg = record
+                break
+    return ok({"message_id": msg["id"], "starred": g.user_id in msg.get("starred_by", [])})
+
+
+@app.route("/api/messages/<message_id>/forward", methods=["POST"])
+@login_required
+def api_message_forward(message_id):
+    targets = [clean_text(t, 64) for t in ((request.get_json(silent=True) or {}).get("conversation_ids") or [])][:20]
+    msg, _conv, error = _message_for(g.user_id, message_id)
+    if error:
+        return fail(error, 404, "not_found")
+    if msg.get("type") in {"system"}:
+        return fail("System messages cannot be forwarded", 422, "unsupported")
+    sent = []
+    for target_id in targets:
+        target = find_conversation(target_id)
+        if not is_participant(target, g.user_id):
+            continue
+        if target.get("type", "direct") == "direct":
+            others = [p for p in target["participants"] if p != g.user_id]
+            if others and is_blocked_between(g.user_id, others[0]):
+                continue
+        payload = {
+            "conversation_id": target_id,
+            "type": msg.get("type", "text"),
+            "content": msg.get("content", ""),
+            "attachment": msg.get("attachment"),
+            "client_id": uuid.uuid4().hex,
+        }
+        new_msg, conv, err = send_message_core(g.user_id, payload)
+        if err or not new_msg:
+            continue
+        with messages_store.transaction() as messages:
+            for record in messages:
+                if record["id"] == new_msg["id"]:
+                    record["forwarded_from"] = {
+                        "message_id": msg["id"],
+                        "user_id": msg["sender_id"],
+                        "name": (users_by_id().get(msg["sender_id"]) or {}).get("display_name", "Unknown"),
+                    }
+                    new_msg = record
+                    break
+        broadcast_message(new_msg, conv)
+        sent.append(target_id)
+    if not sent:
+        return fail("Nothing was forwarded", 422, "no_targets")
+    return ok({"forwarded_to": sent})
+
+
+@app.route("/api/messages/search")
+@login_required
+def api_message_search():
+    query = clean_text(request.args.get("q"), 120).lower()
+    conversation_id = clean_text(request.args.get("conversation_id"), 64)
+    sender = clean_text(request.args.get("sender_id"), 64)
+    mtype = clean_text(request.args.get("type"), 20)
+    limit = min(100, max(1, int(request.args.get("limit", 40) or 40)))
+
+    conversations = {
+        c["id"]: c for c in conversations_store.read() if g.user_id in c["participants"]
+    }
+    by_id = users_by_id()
+    results = []
+    for msg in messages_store.read():
+        conv = conversations.get(msg["conversation_id"])
+        if not conv or message_expired(msg) or msg.get("deleted_for_all"):
+            continue
+        if g.user_id in (msg.get("deleted_for") or []):
+            continue
+        if conversation_id and msg["conversation_id"] != conversation_id:
+            continue
+        if sender and msg["sender_id"] != sender:
+            continue
+        if mtype and msg.get("type") != mtype:
+            continue
+        if query:
+            hay = f"{msg.get('content') or ''} {(msg.get('attachment') or {}).get('original_name', '')}".lower()
+            if query not in hay:
+                continue
+        group = group_by_conversation(conv["id"])
+        item = serialize_message(msg, g.user_id, by_id, None, group)
+        item["conversation_title"] = (
+            group["name"] if group else ((by_id.get(next((p for p in conv["participants"] if p != g.user_id), "")) or {}).get("display_name") or "Chat")
+        )
+        results.append(item)
+    results.sort(key=lambda m: m["created_at"], reverse=True)
+    return ok({"results": results[:limit], "total": len(results)})
+
+
+@app.route("/api/conversations/<conversation_id>/pins")
+@login_required
+def api_conversation_pins(conversation_id):
+    conv = find_conversation(conversation_id)
+    if not is_participant(conv, g.user_id):
+        return fail("Conversation not found", 404, "not_found")
+    by_id = users_by_id()
+    group = group_by_conversation(conv["id"])
+    pinned = [
+        serialize_message(m, g.user_id, by_id, None, group)
+        for m in messages_store.read()
+        if m["conversation_id"] == conv["id"] and m.get("pinned") and not m.get("deleted_for_all") and not message_expired(m)
+    ]
+    pinned.sort(key=lambda m: m.get("pinned_at") or "", reverse=True)
+    return ok({"pinned": pinned})
+
+
+# --------------------------------------------------------------------------------------
+# Conversation management: pin / archive / mute / clear / delete / disappearing
+# --------------------------------------------------------------------------------------
+
+
+@app.route("/api/conversations/<conversation_id>/flags", methods=["POST"])
+@login_required
+def api_conversation_flags(conversation_id):
+    data = request.get_json(silent=True) or {}
+    conv = find_conversation(conversation_id)
+    if not is_participant(conv, g.user_id):
+        return fail("Conversation not found", 404, "not_found")
+    updates = {}
+    for flag in ("pinned", "archived", "muted"):
+        if flag in data:
+            updates[flag] = bool(data[flag])
+    with conversations_store.transaction() as conversations:
+        for record in conversations:
+            if record["id"] == conversation_id:
+                for flag, value in updates.items():
+                    members = set(record.get(flag) or [])
+                    if value:
+                        members.add(g.user_id)
+                    else:
+                        members.discard(g.user_id)
+                    record[flag] = sorted(members)
+                conv = record
+                break
+    return ok({"conversation": conversation_summary(
+        conv, g.user_id, users_by_id(), group_messages_by_conversation(),
+        {m["id"]: m for m in messages_store.read()},
+    )})
+
+
+@app.route("/api/conversations/<conversation_id>", methods=["DELETE"])
+@login_required
+def api_conversation_delete(conversation_id):
+    scope = request.args.get("scope", "me")
+    conv = find_conversation(conversation_id)
+    if not is_participant(conv, g.user_id):
+        return fail("Conversation not found", 404, "not_found")
+    if conv.get("type") == "group":
+        return fail("Use the group endpoints to leave a group", 422, "use_group_api")
+    if scope == "all":
+        with conversations_store.transaction() as conversations:
+            conversations[:] = [c for c in conversations if c["id"] != conversation_id]
+        with messages_store.transaction() as messages:
+            messages[:] = [m for m in messages if m["conversation_id"] != conversation_id]
+        return ok({"deleted": True})
+    with conversations_store.transaction() as conversations:
+        for record in conversations:
+            if record["id"] == conversation_id:
+                record["cleared"] = {g.user_id: now_iso()}
+                record["unread"] = {**record.get("unread", {}), g.user_id: 0}
+                break
+    return ok({"cleared": True})
+
+
+@app.route("/api/conversations/<conversation_id>/disappearing", methods=["POST"])
+@login_required
+def api_conversation_disappearing(conversation_id):
+    seconds = int((request.get_json(silent=True) or {}).get("seconds") or 0)
+    if seconds not in {0, 86400, 604800, 2592000}:
+        return fail("Unsupported duration", 422, "invalid")
+    conv = find_conversation(conversation_id)
+    if not is_participant(conv, g.user_id):
+        return fail("Conversation not found", 404, "not_found")
+    with conversations_store.transaction() as conversations:
+        for record in conversations:
+            if record["id"] == conversation_id:
+                record["disappearing"] = seconds
+                break
+    return ok({"disappearing": seconds})
+
+
+# --------------------------------------------------------------------------------------
+# Media gallery
+# --------------------------------------------------------------------------------------
+
+
+@app.route("/api/conversations/<conversation_id>/media")
+@login_required
+def api_conversation_media(conversation_id):
+    conv = find_conversation(conversation_id)
+    if not is_participant(conv, g.user_id):
+        return fail("Conversation not found", 404, "not_found")
+    by_id = users_by_id()
+    group = group_by_conversation(conv["id"])
+    buckets = {"images": [], "videos": [], "audio": [], "documents": [], "links": []}
+    for msg in messages_store.read():
+        if msg["conversation_id"] != conv["id"] or msg.get("deleted_for_all") or message_expired(msg):
+            continue
+        if g.user_id in (msg.get("deleted_for") or []):
+            continue
+        item = serialize_message(msg, g.user_id, by_id, None, group)
+        mtype = msg.get("type")
+        if mtype == "image":
+            buckets["images"].append(item)
+        elif mtype == "video":
+            buckets["videos"].append(item)
+        elif mtype == "audio":
+            buckets["audio"].append(item)
+        elif mtype == "file":
+            buckets["documents"].append(item)
+        elif mtype == "text" and URL_RE.search(msg.get("content") or ""):
+            buckets["links"].append(item)
+    for key in buckets:
+        buckets[key].sort(key=lambda m: m["created_at"], reverse=True)
+    counts = {key: len(value) for key, value in buckets.items()}
+    return ok({"media": buckets, "counts": counts})
+
+
+# --------------------------------------------------------------------------------------
+# Groups
+# --------------------------------------------------------------------------------------
+
+
+def _group_payload(group_id: str, viewer_id: str) -> dict | None:
+    group = find_group(group_id)
+    conv = find_conversation(group["conversation_id"]) if group else None
+    if not group or not conv or viewer_id not in conv["participants"]:
+        return None
+    return serialize_group(group, viewer_id, users_by_id(), conv)
+
+
+def _broadcast_group(conv: dict, group: dict) -> None:
+    by_id = users_by_id()
+    index = {m["id"]: m for m in messages_store.read()}
+    grouped = group_messages_by_conversation()
+    for participant in conv["participants"]:
+        socketio.emit(
+            "group:update",
+            {
+                "group": serialize_group(group, participant, by_id, conv),
+                "conversation": conversation_summary(conv, participant, by_id, grouped, index),
+            },
+            room=f"user:{participant}",
+        )
+
+
+@app.route("/api/groups", methods=["POST"])
+@login_required
+def api_create_group():
+    me = get_user(g.user_id) or {}
+    data = request.get_json(silent=True) or {}
+    name = clean_text(data.get("name"), 60)
+    description = clean_text(data.get("description"), 300)
+    member_ids = [clean_text(m, 64) for m in (data.get("member_ids") or [])]
+    if not name:
+        return fail("Group name is required", 422, "invalid_name")
+    members = [g.user_id]
+    for uid in member_ids:
+        if uid not in members and get_user(uid) and len(members) < GROUP_MAX_MEMBERS:
+            members.append(uid)
+
+    conversation_id = new_id("conv")
+    group_id = new_id("grp")
+    now = now_iso()
+    conv = {
+        "id": conversation_id,
+        "type": "group",
+        "participants": members,
+        "created_at": now,
+        "updated_at": now,
+        "unread": {uid: 0 for uid in members},
+        "read_at": {},
+        "muted": [],
+        "pinned": [],
+        "archived": [],
+        "cleared": {},
+        "disappearing": 0,
+    }
+    group = {
+        "id": group_id,
+        "conversation_id": conversation_id,
+        "name": name,
+        "description": description,
+        "avatar": None,
+        "creator_id": g.user_id,
+        "admins": [g.user_id],
+        "created_at": now,
+        "updated_at": now,
+        "join_token": uuid.uuid4().hex,
+        "deleted": False,
+    }
+    with MULTI_STORE_LOCK:
+        with groups_store.transaction() as groups:
+            groups.append(group)
+        with conversations_store.transaction() as conversations:
+            conversations.append(conv)
+
+    post_system_message(conversation_id, g.user_id, f"{me['display_name']} created the group")
+    for uid in members[1:]:
+        notify(uid, "group_member", f"Added to {name}", f"{me['display_name']} added you to a group.", {"group_id": group_id})
+
+    by_id = users_by_id()
+    grouped = group_messages_by_conversation()
+    for uid in members:
+        socketio.emit(
+            "conversation:new",
+            {"conversation": conversation_summary(conv, uid, by_id, grouped)},
+            room=f"user:{uid}",
+        )
+    return ok({"group": _group_payload(group_id, g.user_id)}, 201)
+
+
+@app.route("/api/groups/<group_id>")
+@login_required
+def api_group_detail(group_id):
+    payload = _group_payload(group_id, g.user_id)
+    if not payload:
+        return fail("Group not found", 404, "not_found")
+    return ok({"group": payload})
+
+
+@app.route("/api/groups/<group_id>", methods=["PATCH"])
+@login_required
+def api_group_update(group_id):
+    me = get_user(g.user_id) or {}
+    group = find_group(group_id)
+    if not group:
+        return fail("Group not found", 404, "not_found")
+    if not is_group_admin(group, g.user_id):
+        return fail("Only admins can edit this group", 403, "forbidden")
+    data = request.get_json(silent=True) or {}
+    changes = {}
+    if "name" in data:
+        name = clean_text(data.get("name"), 60)
+        if not name:
+            return fail("Group name is required", 422, "invalid_name")
+        changes["name"] = name
+    if "description" in data:
+        changes["description"] = clean_text(data.get("description"), 300)
+    with groups_store.transaction() as groups:
+        for record in groups:
+            if record["id"] == group_id:
+                record.update(changes)
+                record["updated_at"] = now_iso()
+                group = record
+                break
+    conv = find_conversation(group["conversation_id"])
+    _broadcast_group(conv, group)
+    if "name" in changes:
+        post_system_message(conv["id"], g.user_id, f"{me['display_name']} renamed the group to {changes['name']}")
+    return ok({"group": _group_payload(group_id, g.user_id)})
+
+
+@app.route("/api/groups/<group_id>/avatar", methods=["POST"])
+@login_required
+def api_group_avatar(group_id):
+    group = find_group(group_id)
+    if not group:
+        return fail("Group not found", 404, "not_found")
+    if not is_group_admin(group, g.user_id):
+        return fail("Only admins can change the group photo", 403, "forbidden")
+    upload = request.files.get("avatar")
+    if not upload:
+        return fail("No image uploaded", 422, "missing_file")
+    stored = _save_upload(upload, GROUP_AVATAR_DIR, IMAGE_EXT, MAX_AVATAR_BYTES)
+    if not stored:
+        return fail("Unsupported image", 422, "invalid_file")
+    with groups_store.transaction() as groups:
+        for record in groups:
+            if record["id"] == group_id:
+                record["avatar"] = stored
+                group = record
+                break
+    _broadcast_group(find_conversation(group["conversation_id"]), group)
+    return ok({"group": _group_payload(group_id, g.user_id)})
+
+
+@app.route("/api/groups/<group_id>/members", methods=["POST"])
+@login_required
+def api_group_add_members(group_id):
+    me = get_user(g.user_id) or {}
+    group = find_group(group_id)
+    if not group:
+        return fail("Group not found", 404, "not_found")
+    if not is_group_admin(group, g.user_id):
+        return fail("Only admins can add members", 403, "forbidden")
+    conv = find_conversation(group["conversation_id"])
+    wanted = [clean_text(u, 64) for u in ((request.get_json(silent=True) or {}).get("user_ids") or [])]
+    added = []
+    with conversations_store.transaction() as conversations:
+        for record in conversations:
+            if record["id"] == conv["id"]:
+                for uid in wanted:
+                    if not get_user(uid) or uid in record["participants"]:
+                        continue
+                    if len(record["participants"]) >= GROUP_MAX_MEMBERS:
+                        break
+                    record["participants"].append(uid)
+                    record.setdefault("unread", {})[uid] = 0
+                    added.append(uid)
+                conv = record
+                break
+    if not added:
+        return fail("No members were added", 422, "no_change")
+    names = ", ".join((get_user(u) or {}).get("display_name", u) for u in added)
+    post_system_message(conv["id"], g.user_id, f"{me['display_name']} added {names}")
+    for uid in added:
+        notify(uid, "group_member", f"Added to {group['name']}", f"{me['display_name']} added you.", {"group_id": group_id})
+        socketio.emit("conversation:new", {"conversation": conversation_summary(
+            conv, uid, users_by_id(), group_messages_by_conversation(),
+        )}, room=f"user:{uid}")
+    _broadcast_group(conv, group)
+    return ok({"group": _group_payload(group_id, g.user_id)})
+
+
+@app.route("/api/groups/<group_id>/members/<member_id>", methods=["DELETE"])
+@login_required
+def api_group_remove_member(group_id, member_id):
+    me = get_user(g.user_id) or {}
+    group = find_group(group_id)
+    if not group:
+        return fail("Group not found", 404, "not_found")
+    conv = find_conversation(group["conversation_id"])
+    if not is_participant(conv, g.user_id):
+        return fail("Group not found", 404, "not_found")
+    if member_id != g.user_id and not is_group_admin(group, g.user_id):
+        return fail("Only admins can remove members", 403, "forbidden")
+    if member_id == group["creator_id"]:
+        return fail("The group creator cannot be removed", 422, "forbidden")
+    member = get_user(member_id)
+    if not member:
+        return fail("Member not found", 404, "not_found")
+    with conversations_store.transaction() as conversations:
+        for record in conversations:
+            if record["id"] == conv["id"]:
+                record["participants"] = [p for p in record["participants"] if p != member_id]
+                record.get("unread", {}).pop(member_id, None)
+                conv = record
+                break
+    with groups_store.transaction() as groups:
+        for record in groups:
+            if record["id"] == group_id:
+                record["admins"] = [a for a in record.get("admins", []) if a != member_id]
+                group = record
+                break
+    if member_id == g.user_id:
+        post_system_message(conv["id"], g.user_id, f"{member.get('display_name')} left the group")
+    else:
+        post_system_message(conv["id"], g.user_id, f"{me['display_name']} removed {member.get('display_name')}")
+        notify(member_id, "group_member", f"Removed from {group['name']}", f"{me['display_name']} removed you.", {"group_id": group_id})
+        socketio.emit("group:removed", {"group_id": group_id, "conversation_id": conv["id"]}, room=f"user:{member_id}")
+    _broadcast_group(conv, group)
+    return ok({"left": True})
+
+
+@app.route("/api/groups/<group_id>/admins", methods=["POST"])
+@login_required
+def api_group_admin_toggle(group_id):
+    group = find_group(group_id)
+    if not group:
+        return fail("Group not found", 404, "not_found")
+    if not is_group_admin(group, g.user_id):
+        return fail("Only admins can manage administrators", 403, "forbidden")
+    data = request.get_json(silent=True) or {}
+    user_id = clean_text(data.get("user_id"), 64)
+    make_admin = bool(data.get("admin", True))
+    conv = find_conversation(group["conversation_id"])
+    if not is_participant(conv, user_id):
+        return fail("Member not found", 404, "not_found")
+    if user_id == group["creator_id"]:
+        return fail("The creator is always an admin", 422, "forbidden")
+    with groups_store.transaction() as groups:
+        for record in groups:
+            if record["id"] == group_id:
+                admins = set(record.get("admins") or [])
+                if make_admin:
+                    admins.add(user_id)
+                else:
+                    admins.discard(user_id)
+                record["admins"] = sorted(admins)
+                group = record
+                break
+    _broadcast_group(conv, group)
+    return ok({"group": _group_payload(group_id, g.user_id)})
+
+
+@app.route("/api/groups/<group_id>/leave", methods=["POST"])
+@login_required
+def api_group_leave(group_id):
+    group = find_group(group_id)
+    if not group:
+        return fail("Group not found", 404, "not_found")
+    if group["creator_id"] == g.user_id:
+        return fail("Transfer ownership or delete the group instead", 422, "creator_cannot_leave")
+    return api_group_remove_member(group_id, g.user_id)
+
+
+@app.route("/api/groups/<group_id>", methods=["DELETE"])
+@login_required
+def api_group_delete(group_id):
+    group = find_group(group_id)
+    if not group:
+        return fail("Group not found", 404, "not_found")
+    if group["creator_id"] != g.user_id:
+        return fail("Only the group creator can delete the group", 403, "forbidden")
+    conv = find_conversation(group["conversation_id"])
+    with groups_store.transaction() as groups:
+        for record in groups:
+            if record["id"] == group_id:
+                record["deleted"] = True
+                break
+    with conversations_store.transaction() as conversations:
+        conversations[:] = [c for c in conversations if c["id"] != conv["id"]]
+    for uid in conv["participants"]:
+        socketio.emit("group:deleted", {"group_id": group_id, "conversation_id": conv["id"]}, room=f"user:{uid}")
+    return ok({"deleted": True})
+
+
+@app.route("/api/groups/<group_id>/invite", methods=["POST"])
+@login_required
+def api_group_invite(group_id):
+    group = find_group(group_id)
+    if not group:
+        return fail("Group not found", 404, "not_found")
+    conv = find_conversation(group["conversation_id"])
+    if not is_participant(conv, g.user_id) or not is_group_admin(group, g.user_id):
+        return fail("Only admins can create invite links", 403, "forbidden")
+    if not group.get("join_token"):
+        with groups_store.transaction() as groups:
+            for record in groups:
+                if record["id"] == group_id:
+                    record["join_token"] = uuid.uuid4().hex
+                    group = record
+                    break
+    return ok({"token": group["join_token"], "url": url_for("join_page", token=group["join_token"], _external=True)})
+
+
+@app.route("/api/groups/join/<token>", methods=["POST"])
+@login_required
+def api_group_join(token):
+    me = get_user(g.user_id) or {}
+    group = next((x for x in all_groups() if x.get("join_token") == token), None)
+    if not group:
+        return fail("Invite link is not valid", 404, "not_found")
+    conv = find_conversation(group["conversation_id"])
+    if g.user_id in conv["participants"]:
+        return ok({"already_member": True, "conversation_id": conv["id"]})
+    if len(conv["participants"]) >= GROUP_MAX_MEMBERS:
+        return fail("This group is full", 422, "full")
+    with conversations_store.transaction() as conversations:
+        for record in conversations:
+            if record["id"] == conv["id"]:
+                record["participants"].append(g.user_id)
+                record.setdefault("unread", {})[g.user_id] = 0
+                conv = record
+                break
+    post_system_message(conv["id"], g.user_id, f"{me['display_name']} joined the group")
+    _broadcast_group(conv, group)
+    return ok({"conversation_id": conv["id"], "group": _group_payload(group["id"], g.user_id)})
+
+
+# --------------------------------------------------------------------------------------
+# Contacts & blocking
+# --------------------------------------------------------------------------------------
+
+
+@app.route("/api/contacts")
+@login_required
+def api_contacts():
+    by_id = users_by_id()
+    rows = [r for r in contacts_store.read().get("contacts", []) if r["owner_id"] == g.user_id]
+    users = [public_user(by_id.get(r["user_id"]), viewer_id=g.user_id) for r in rows if r["user_id"] in by_id]
+    users = [u for u in users if u]
+    users.sort(key=lambda u: (not u["online"], u["display_name"].lower()))
+    blocked = [
+        public_user(by_id.get(uid), viewer_id=g.user_id)
+        for uid in sorted(blocked_ids(g.user_id))
+        if uid in by_id
+    ]
+    return ok({"contacts": users, "blocked": [u for u in blocked if u]})
+
+
+@app.route("/api/contacts", methods=["POST"])
+@login_required
+def api_contact_add():
+    user_id = clean_text((request.get_json(silent=True) or {}).get("user_id"), 64)
+    if not get_user(user_id) or user_id == g.user_id:
+        return fail("User not found", 404, "not_found")
+    changed = add_contact(g.user_id, user_id)
+    return ok({"added": changed, "contact": public_user(get_user(user_id), viewer_id=g.user_id)})
+
+
+@app.route("/api/contacts/<user_id>", methods=["DELETE"])
+@login_required
+def api_contact_remove(user_id):
+    return ok({"removed": remove_contact(g.user_id, user_id)})
+
+
+@app.route("/api/contacts/block", methods=["POST"])
+@login_required
+def api_contact_block():
+    data = request.get_json(silent=True) or {}
+    user_id = clean_text(data.get("user_id"), 64)
+    blocked = bool(data.get("blocked", True))
+    if user_id == g.user_id:
+        return fail("You cannot block yourself", 422, "invalid")
+    user = get_user(user_id)
+    if not user:
+        return fail("User not found", 404, "not_found")
+    changed = set_block(g.user_id, user_id, blocked)
+    if blocked and changed:
+        conv = conversation_for_pair(g.user_id, user_id)
+        if conv:
+            with conversations_store.transaction() as conversations:
+                for record in conversations:
+                    if record["id"] == conv["id"]:
+                        record.setdefault("read_at", {})[g.user_id] = now_iso()
+                        break
+    return ok({"blocked": blocked, "changed": changed, "user": public_user(user, viewer_id=g.user_id)})
+
+
+# --------------------------------------------------------------------------------------
+# Privacy settings
+# --------------------------------------------------------------------------------------
+
+
+@app.route("/api/users/privacy", methods=["PATCH", "POST"])
+@login_required
+def api_update_privacy():
+    data = request.get_json(silent=True) or {}
+    allowed_fields = {"last_seen", "online", "avatar", "bio", "status"}
+    updates = {}
+    for field, value in data.items():
+        if field in allowed_fields:
+            if value not in PRIVACY_LEVELS:
+                return fail(f"Invalid value for {field}", 422, "invalid_privacy")
+            updates[field] = value
+        elif field == "read_receipts":
+            updates["read_receipts"] = bool(value)
+    with users_store.transaction() as users:
+        for user in users:
+            if user["id"] == g.user_id:
+                current = privacy_settings(user)
+                current.update(updates)
+                user["privacy"] = current
+                break
+    return ok({"privacy": privacy_settings(get_user(g.user_id))})
+
+
+# --------------------------------------------------------------------------------------
+# Status updates (WhatsApp-style, 24h)
+# --------------------------------------------------------------------------------------
+
+
+def status_expired(status: dict) -> bool:
+    moment = parse_iso(status.get("expires_at"))
+    return bool(moment) and moment <= datetime.now(timezone.utc)
+
+
+def status_visible(status: dict, viewer_id: str | None) -> bool:
+    if status_expired(status) or status.get("deleted"):
+        return False
+    owner = get_user(status["user_id"])
+    if not owner:
+        return False
+    if not viewer_id or viewer_id == owner["id"]:
+        return True
+    if is_blocked_between(owner["id"], viewer_id):
+        return False
+    privacy = status.get("privacy") or {}
+    mode = privacy.get("mode", "contacts")
+    selected = set(privacy.get("selected") or [])
+    if mode == "except":
+        return viewer_id not in selected
+    if mode == "selected":
+        return viewer_id in selected
+    if mode == "contacts":
+        return viewer_id in contact_ids(owner["id"])
+    return True
+
+
+def serialize_status(status: dict, viewer_id: str) -> dict:
+    owner = get_user(status["user_id"]) or {}
+    media = status.get("media") or None
+    return {
+        "id": status["id"],
+        "user_id": status["user_id"],
+        "owner": public_user(owner, viewer_id=viewer_id),
+        "type": status.get("type", "text"),
+        "text": status.get("text", ""),
+        "caption": status.get("caption", ""),
+        "background": status.get("background", "#0e7c6b"),
+        "color": status.get("color", "#ffffff"),
+        "media": {"url": f"/uploads/statuses/{media['filename']}", "mime": media.get("mime"), "size": media.get("size")} if media else None,
+        "created_at": status["created_at"],
+        "expires_at": status["expires_at"],
+        "view_count": len(status.get("viewers") or []),
+        "viewed": viewer_id in (status.get("viewers") or []),
+        "mine": status["user_id"] == viewer_id,
+        "viewers": (status.get("viewers") or []) if status["user_id"] == viewer_id else [],
+    }
+
+
+@app.route("/api/statuses")
+@login_required
+def api_statuses():
+    all_statuses = [s for s in statuses_store.read() if not status_expired(s) and not s.get("deleted")]
+    mine = [s for s in all_statuses if s["user_id"] == g.user_id]
+    by_user: dict[str, list[dict]] = defaultdict(list)
+    for status in all_statuses:
+        if status["user_id"] == g.user_id:
+            continue
+        if not status_visible(status, g.user_id):
+            continue
+        by_user[status["user_id"]].append(status)
+
+    by_id = users_by_id()
+    rings = []
+    for user_id, items in by_user.items():
+        items.sort(key=lambda s: s["created_at"])
+        owner = public_user(by_id.get(user_id), viewer_id=g.user_id)
+        if not owner:
+            continue
+        rings.append({
+            "user": owner,
+            "statuses": [serialize_status(s, g.user_id) for s in items],
+            "unviewed": sum(1 for s in items if g.user_id not in (s.get("viewers") or [])),
+            "updated_at": items[-1]["created_at"],
+        })
+    rings.sort(key=lambda r: (r["unviewed"] == 0, r["updated_at"]), reverse=False)
+    rings.sort(key=lambda r: r["updated_at"], reverse=True)
+    rings.sort(key=lambda r: r["unviewed"] > 0, reverse=True)
+
+    mine_sorted = sorted(mine, key=lambda s: s["created_at"], reverse=True)
+    return ok({
+        "mine": [serialize_status(s, g.user_id) for s in mine_sorted],
+        "rings": rings,
+    })
+
+
+@app.route("/api/statuses", methods=["POST"])
+@login_required
+def api_status_create():
+    if request.files.get("file"):
+        upload = request.files["file"]
+        ext = (upload.filename or "").rsplit(".", 1)[-1].lower()
+        kind = "image" if ext in IMAGE_EXT else "video" if ext in VIDEO_EXT else None
+        if not kind:
+            return fail("Upload an image or a video", 422, "invalid_file")
+        stored = _save_upload(upload, STATUS_DIR, IMAGE_EXT | VIDEO_EXT, MAX_UPLOAD_BYTES)
+        if not stored:
+            return fail("File could not be stored", 422, "invalid_file")
+        payload = request.form
+        media = {
+            "filename": stored,
+            "mime": upload.mimetype or mimetypes.guess_type(stored)[0] or "application/octet-stream",
+            "size": (STATUS_DIR / stored).stat().st_size,
+        }
+        status_type = kind
+        text = clean_text(payload.get("caption"), 500)
+        caption = text
+        background = "#111111"
+        color = "#ffffff"
+    else:
+        data = request.get_json(silent=True) or {}
+        text = clean_text(data.get("text"), 700)
+        if not text:
+            return fail("Write something first", 422, "empty")
+        status_type = "text"
+        media = None
+        caption = ""
+        background = clean_text(data.get("background"), 20) or "#0e7c6b"
+        color = clean_text(data.get("color"), 20) or "#ffffff"
+        payload = data
+
+    mode = payload.get("privacy") or "contacts"
+    if mode not in {"everyone", "contacts", "selected", "except"}:
+        mode = "contacts"
+    raw_selected = payload.get("selected")
+    if isinstance(raw_selected, str):
+        raw_selected = [s for s in raw_selected.split(",") if s]
+    selected = [clean_text(u, 64) for u in (raw_selected or [])][:200]
+
+    if status_type == "text" and not text:
+        return fail("Write something first", 422, "empty")
+    if status_type in {"image", "video"} and not media:
+        return fail("Upload a file", 422, "empty")
+
+    now = datetime.now(timezone.utc)
+    status = {
+        "id": new_id("sts"),
+        "user_id": g.user_id,
+        "type": status_type,
+        "text": text,
+        "caption": caption,
+        "background": background,
+        "color": color,
+        "media": media,
+        "privacy": {"mode": mode, "selected": selected},
+        "created_at": now_iso(),
+        "expires_at": (now + timedelta(seconds=STATUS_TTL_SECONDS)).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "viewers": [],
+        "deleted": False,
+    }
+    with statuses_store.transaction() as items:
+        items.append(status)
+    socketio.emit("status:created", {"status": serialize_status(status, g.user_id)}, room=f"user:{g.user_id}")
+    for user in all_users():
+        if user["id"] != g.user_id and status_visible(status, user["id"]):
+            socketio.emit("status:new", {"user_id": g.user_id}, room=f"user:{user['id']}")
+    return ok({"status": serialize_status(status, g.user_id)}, 201)
+
+
+@app.route("/api/statuses/<status_id>/view", methods=["POST"])
+@login_required
+def api_status_view(status_id):
+    status = next((s for s in statuses_store.read() if s["id"] == status_id), None)
+    if not status or not status_visible(status, g.user_id):
+        return fail("Status not found", 404, "not_found")
+    with statuses_store.transaction() as items:
+        for record in items:
+            if record["id"] == status_id:
+                viewers = record.setdefault("viewers", [])
+                if g.user_id not in viewers:
+                    viewers.append(g.user_id)
+                status = record
+                break
+    if status["user_id"] != g.user_id:
+        socketio.emit("status:viewed", {
+            "status_id": status_id,
+            "user_id": g.user_id,
+            "viewer": public_user(get_user(g.user_id), viewer_id=status["user_id"]),
+        }, room=f"user:{status['user_id']}")
+    return ok({"viewed": True, "view_count": len(status.get("viewers") or [])})
+
+
+@app.route("/api/statuses/<status_id>", methods=["DELETE"])
+@login_required
+def api_status_delete(status_id):
+    with statuses_store.transaction() as items:
+        for record in items:
+            if record["id"] == status_id:
+                if record["user_id"] != g.user_id:
+                    return fail("Not allowed", 403, "forbidden")
+                record["deleted"] = True
+                break
+    return ok({"deleted": True})
+
+
+@app.route("/api/statuses/<status_id>/reply", methods=["POST"])
+@login_required
+def api_status_reply(status_id):
+    text = clean_text((request.get_json(silent=True) or {}).get("text"), MAX_MESSAGE_CHARS)
+    if not text:
+        return fail("Write a reply first", 422, "empty")
+    status = next((s for s in statuses_store.read() if s["id"] == status_id), None)
+    if not status or not status_visible(status, g.user_id):
+        return fail("Status not found", 404, "not_found")
+    owner_id = status["user_id"]
+    if owner_id == g.user_id:
+        return fail("You cannot reply to your own status", 422, "invalid")
+    if is_blocked_between(g.user_id, owner_id):
+        return fail("This status is unavailable", 403, "blocked")
+    conv = ensure_conversation(g.user_id, owner_id)
+    payload = {"conversation_id": conv["id"], "type": "text", "content": text, "client_id": uuid.uuid4().hex}
+    message, conv, error = send_message_core(g.user_id, payload)
+    if error:
+        return fail(error, 422, "send_failed")
+    with messages_store.transaction() as messages:
+        for record in messages:
+            if record["id"] == message["id"]:
+                record["status_reply"] = {"status_id": status_id, "preview": (status.get("text") or status.get("caption") or "Status")[:120]}
+                message = record
+                break
+    broadcast_message(message, conv)
+    notify(owner_id, "status_reply", "New reply to your status", text[:120], {"conversation_id": conv["id"], "status_id": status_id})
+    return ok({"message": serialize_message(message, g.user_id, users_by_id())}, 201)
+
+
+# --------------------------------------------------------------------------------------
+# Socket.IO — group calls (mesh WebRTC, signalled by Flask)
+# --------------------------------------------------------------------------------------
+
+_group_calls: dict[str, dict] = {}
+_user_group_call: dict[str, str] = {}
+_group_calls_lock = threading.RLock()
+
+
+def _group_call_state(call: dict) -> dict:
+    by_id = users_by_id()
+    participants = []
+    for uid, state in call["participants"].items():
+        user = public_user(by_id.get(uid), viewer_id=None)
+        if not user:
+            continue
+        participants.append({
+            "user": user,
+            "muted": bool(state.get("muted")),
+            "camera": bool(state.get("camera")),
+            "joined_at": state.get("joined_at"),
+        })
+    return {
+        "call_id": call["id"],
+        "conversation_id": call["conversation_id"],
+        "kind": call["kind"],
+        "host_id": call["host_id"],
+        "started_at": call["started_at"],
+        "participants": participants,
+    }
+
+
+def _broadcast_group_call(call: dict) -> None:
+    state = _group_call_state(call)
+    for uid in call["participants"]:
+        socketio.emit("groupcall:state", state, room=f"user:{uid}")
+
+
+def _close_group_call(call_id: str, reason: str = "ended") -> None:
+    call = _group_calls.pop(call_id, None)
+    if not call:
+        return
+    duration = int((time.time() - call.get("started_ts", time.time())))
+    for uid in list(call["participants"]):
+        _user_group_call.pop(uid, None)
+    for uid in call["participants"]:
+        socketio.emit("groupcall:ended", {"call_id": call_id, "reason": reason}, room=f"user:{uid}")
+    group = group_by_conversation(call["conversation_id"])
+    participants = list(call["participants"])
+    with calls_store.transaction() as calls:
+        calls.append({
+            "id": call_id,
+            "caller_id": call["host_id"],
+            "callee_id": None,
+            "conversation_id": call["conversation_id"],
+            "group_id": (group or {}).get("id"),
+            "group_name": (group or {}).get("name"),
+            "is_group": True,
+            "participants": participants,
+            "kind": call["kind"],
+            "status": "answered" if participants else "missed",
+            "duration": max(0, duration),
+            "started_at": call["started_at"],
+        })
+
+
+@socketio.on("groupcall:start")
+def on_groupcall_start(data):
+    user_id = _sid_user.get(request.sid)
+    data = data or {}
+    conv = find_conversation(clean_text(data.get("conversation_id"), 64))
+    if not user_id or not is_participant(conv, user_id) or conv.get("type") != "group":
+        emit("groupcall:error", {"reason": "invalid"})
+        return
+    kind = "video" if data.get("kind") == "video" else "audio"
+    with _group_calls_lock:
+        if user_id in _user_group_call:
+            emit("groupcall:error", {"reason": "busy"})
+            return
+        call_id = new_id("gcall")
+        call = {
+            "id": call_id,
+            "conversation_id": conv["id"],
+            "kind": kind,
+            "host_id": user_id,
+            "started_at": now_iso(),
+            "started_ts": time.time(),
+            "participants": {user_id: {"joined_at": time.time(), "muted": False, "camera": kind == "video"}},
+        }
+        _group_calls[call_id] = call
+        _user_group_call[user_id] = call_id
+
+    for participant in conv["participants"]:
+        if participant == user_id:
+            continue
+        socketio.emit("groupcall:incoming", {
+            "call_id": call_id,
+            "conversation_id": conv["id"],
+            "kind": kind,
+            "from_user": public_user(get_user(user_id)),
+            "group": {"id": (group_by_conversation(conv["id"]) or {}).get("id"), "name": (group_by_conversation(conv["id"]) or {}).get("name")},
+        }, room=f"user:{participant}")
+    _broadcast_group_call(call)
+    emit("groupcall:started", _group_call_state(call))
+    broadcast_presence(user_id)
+
+
+@socketio.on("groupcall:join")
+def on_groupcall_join(data):
+    user_id = _sid_user.get(request.sid)
+    call_id = clean_text((data or {}).get("call_id"), 64)
+    call = _group_calls.get(call_id)
+    if not user_id or not call:
+        emit("groupcall:error", {"reason": "not_found"})
+        return
+    conv = find_conversation(call["conversation_id"])
+    if not is_participant(conv, user_id):
+        emit("groupcall:error", {"reason": "forbidden"})
+        return
+    with _group_calls_lock:
+        other_call = _user_group_call.get(user_id)
+        if other_call and other_call != call_id:
+            emit("groupcall:error", {"reason": "busy"})
+            return
+        existing = [uid for uid in call["participants"] if uid != user_id]
+        call["participants"].setdefault(user_id, {
+            "joined_at": time.time(),
+            "muted": False,
+            "camera": call["kind"] == "video",
+        })
+        _user_group_call[user_id] = call_id
+
+    emit("groupcall:joined", {
+        "call": _group_call_state(call),
+        "peers": [public_user(get_user(uid)) for uid in existing],
+    })
+    for uid in existing:
+        socketio.emit("groupcall:peer-joined", {
+            "call_id": call_id,
+            "participant": {"user": public_user(get_user(user_id)), "muted": False, "camera": call["kind"] == "video"},
+        }, room=f"user:{uid}")
+    _broadcast_group_call(call)
+    broadcast_presence(user_id)
+
+
+@socketio.on("groupcall:leave")
+def on_groupcall_leave(data):
+    user_id = _sid_user.get(request.sid)
+    call_id = clean_text((data or {}).get("call_id"), 64)
+    call = _group_calls.get(call_id)
+    if not user_id or not call or user_id not in call["participants"]:
+        return
+    with _group_calls_lock:
+        call["participants"].pop(user_id, None)
+        _user_group_call.pop(user_id, None)
+        remaining = list(call["participants"])
+    for uid in remaining:
+        socketio.emit("groupcall:peer-left", {"call_id": call_id, "user_id": user_id}, room=f"user:{uid}")
+    if remaining:
+        _broadcast_group_call(call)
+    else:
+        _close_group_call(call_id, "ended")
+    broadcast_presence(user_id)
+
+
+@socketio.on("groupcall:signal")
+def on_groupcall_signal(data):
+    user_id = _sid_user.get(request.sid)
+    data = data or {}
+    call = _group_calls.get(clean_text(data.get("call_id"), 64))
+    target = clean_text(data.get("to"), 64)
+    if not user_id or not call or user_id not in call["participants"] or target not in call["participants"]:
+        return
+    socketio.emit("groupcall:signal", {
+        "call_id": call["id"],
+        "from": user_id,
+        "payload": data.get("payload"),
+    }, room=f"user:{target}")
+
+
+@socketio.on("groupcall:media")
+def on_groupcall_media(data):
+    user_id = _sid_user.get(request.sid)
+    data = data or {}
+    call = _group_calls.get(clean_text(data.get("call_id"), 64))
+    if not user_id or not call or user_id not in call["participants"]:
+        return
+    state = call["participants"][user_id]
+    if "muted" in data:
+        state["muted"] = bool(data["muted"])
+    if "camera" in data:
+        state["camera"] = bool(data["camera"])
+    _broadcast_group_call(call)
+
+
+@app.route("/api/groupcalls/active")
+@login_required
+def api_groupcall_active():
+    conversation_id = clean_text(request.args.get("conversation_id"), 64)
+    conv = find_conversation(conversation_id)
+    if not is_participant(conv, g.user_id):
+        return fail("Conversation not found", 404, "not_found")
+    for call in _group_calls.values():
+        if call["conversation_id"] == conversation_id:
+            return ok({"call": _group_call_state(call), "joined": g.user_id in call["participants"]})
+    return ok({"call": None, "joined": False})
+
+
+# --------------------------------------------------------------------------------------
+# Call history
+# --------------------------------------------------------------------------------------
+
+
+def serialize_call(record: dict, viewer_id: str, by_id: dict[str, dict]) -> dict:
+    group = find_group(record.get("group_id")) if record.get("group_id") else None
+    if record.get("is_group"):
+        direction = "group"
+        counterpart = {
+            "id": record.get("group_id"),
+            "display_name": record.get("group_name") or (group or {}).get("name") or "Group call",
+            "avatar_url": group_avatar_url(group) if group else None,
+            "is_group": True,
+        }
+    else:
+        other_id = record["callee_id"] if record["caller_id"] == viewer_id else record["caller_id"]
+        counterpart = public_user(by_id.get(other_id), viewer_id=viewer_id) or {"display_name": "Unknown"}
+        if record["caller_id"] == viewer_id:
+            direction = "outgoing" if record.get("status") == "answered" else "outgoing_missed"
+        else:
+            direction = "incoming" if record.get("status") == "answered" else "missed"
+    return {
+        "id": record["id"],
+        "kind": record.get("kind", "audio"),
+        "status": record.get("status", "answered"),
+        "duration": record.get("duration", 0),
+        "started_at": record.get("started_at"),
+        "direction": direction,
+        "is_group": bool(record.get("is_group")),
+        "participant_count": len(record.get("participants") or []) if record.get("is_group") else 2,
+        "with": counterpart,
+    }
+
+
+@app.route("/api/calls/clear", methods=["POST"])
+@login_required
+def api_calls_clear():
+    mine = {
+        r["id"] for r in calls_store.read()
+        if g.user_id in (r.get("caller_id"), r.get("callee_id")) or g.user_id in (r.get("participants") or [])
+    }
+    with settings_store.transaction() as settings:
+        cleared = settings.setdefault("calls_cleared", {})
+        cleared[g.user_id] = now_iso()
+    return ok({"cleared": len(mine)})
 
 
 # --------------------------------------------------------------------------------------
