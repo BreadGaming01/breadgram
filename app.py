@@ -167,6 +167,7 @@ class JsonStore:
         self.lock_path = self.path.with_name(self.path.name + ".lock")
         self._default_factory = default_factory
         self._lock = threading.RLock()
+        self._local = threading.local()
         if not self.path.exists():
             self._atomic_write(default_factory())
 
@@ -196,13 +197,26 @@ class JsonStore:
 
     @contextlib.contextmanager
     def _guard(self, exclusive: bool):
+        # flock() locks belong to the open file description, so a nested open()+flock()
+        # in the same process would block forever. Track nesting per thread and reuse
+        # the lock that is already held.
+        depth = getattr(self._local, "depth", 0)
+        if depth:
+            self._local.depth = depth + 1
+            try:
+                yield
+            finally:
+                self._local.depth -= 1
+            return
         with self._lock:
             handle = open(self.lock_path, "a+")
             try:
                 if fcntl is not None:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+                self._local.depth = 1
                 yield
             finally:
+                self._local.depth = 0
                 if fcntl is not None:
                     with contextlib.suppress(OSError):
                         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
@@ -714,6 +728,9 @@ GROUP_ROLES = ("owner", "admin", "moderator", "member")
 
 def group_roles(group: dict) -> dict[str, str]:
     roles = dict(group.get("roles") or {})
+    conv = find_conversation(group.get("conversation_id") or "")
+    for uid in (conv or {}).get("participants", []):
+        roles.setdefault(uid, "member")
     owner = group.get("owner_id") or group.get("creator_id")
     if owner:
         roles[owner] = "owner"
@@ -3196,6 +3213,11 @@ def api_group_add_members(group_id):
                     record["participants"].append(uid)
                     record.setdefault("unread", {})[uid] = 0
                     added.append(uid)
+                if added:
+                    roles = dict(record.get("roles") or {})
+                    for uid in added:
+                        roles[uid] = "member"
+                    record["roles"] = roles
                 conv = record
                 break
     if not added:
@@ -3240,6 +3262,9 @@ def api_group_remove_member(group_id, member_id):
         for record in groups:
             if record["id"] == group_id:
                 record["admins"] = [a for a in record.get("admins", []) if a != member_id]
+                roles = dict(record.get("roles") or {})
+                roles.pop(member_id, None)
+                record["roles"] = roles
                 group = record
                 break
     if member_id == g.user_id:
