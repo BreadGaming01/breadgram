@@ -1,0 +1,103 @@
+{% extends "social_base.html" %}
+{% block title %}{{ blog.title }}{% endblock %}
+
+{% block content %}
+<article class="s-article" data-blog-id="{{ blog.id }}">
+  <header class="s-article__head">
+    <div class="s-meta">
+      <span class="s-chip">{{ blog.category or 'Article' }}</span>
+      <span>{{ blog.published_at|time_ago }}</span>
+      <span>·</span>
+      <span>{{ blog.reading_minutes }} min read</span>
+      <span>·</span>
+      <span>{{ blog.views }} views</span>
+      {% if blog.status == 'draft' %}<span class="s-chip s-chip--draft">draft</span>{% endif %}
+    </div>
+    <h1>{{ blog.title }}</h1>
+    {% if blog.subtitle %}<p class="s-article__subtitle">{{ blog.subtitle }}</p>{% endif %}
+    <div class="s-article__byline">
+      <a class="s-author" href="{{ url_for('social.creator_page', username=author.username) }}">
+        <img class="s-avatar" src="{{ author.avatar_url or url_for('static', filename='favicon.svg') }}" alt="">
+        <span>
+          <strong>{{ author.display_name }}</strong>
+          <small>@{{ author.username }} · {{ author.followers }} followers</small>
+        </span>
+      </a>
+      <div class="s-article__actions">
+        {% if blog.author.id != me.id %}
+        <button class="btn btn--ghost btn--sm" type="button" data-follow="{{ author.id }}" data-following="{{ '1' if following else '0' }}">
+          {{ 'Following' if following else 'Follow' }}
+        </button>
+        {% else %}
+        <a class="btn btn--ghost btn--sm" href="{{ url_for('social.blog_editor_page', blog_id=blog.id) }}">Edit article</a>
+        {% endif %}
+        <button class="btn btn--ghost btn--sm" type="button" data-share-url="{{ request.url }}">Share</button>
+        <button class="icon-btn" type="button" data-report data-target-type="blog" data-target-id="{{ blog.id }}" aria-label="Report article">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v18M5 8h14"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  {% if blog.cover_url %}
+  <figure class="s-article__cover"><img src="{{ blog.cover_url }}" alt=""></figure>
+  {% endif %}
+
+  <div class="s-prose">{{ blog.content_html|safe_article }}</div>
+
+  {% if blog.tags %}
+  <div class="s-tags">
+    {% for tag in blog.tags %}<span class="s-chip">#{{ tag }}</span>{% endfor %}
+  </div>
+  {% endif %}
+
+  <footer class="s-article__foot">
+    <button class="btn {{ 'btn--primary' if blog.liked else 'btn--ghost' }}" type="button" data-like-blog="{{ blog.id }}" data-liked="{{ '1' if blog.liked else '0' }}">
+      {{ 'Liked' if blog.liked else 'Like' }} · <span data-like-count>{{ blog.likes }}</span>
+    </button>
+    <button class="btn {{ 'btn--primary' if blog.bookmarked else 'btn--ghost' }}" type="button" data-bookmark data-target-type="blog" data-target-id="{{ blog.id }}">
+      {{ 'Saved' if blog.bookmarked else 'Save' }}
+    </button>
+  </footer>
+</article>
+
+<section class="s-comments" data-comments-for="blog" data-target-id="{{ blog.id }}">
+  <h2>Comments <span class="muted" data-comment-count>({{ blog.comments }})</span></h2>
+  <form class="s-comment-form" data-comment-form>
+    <textarea name="body" rows="3" placeholder="Add a thoughtful comment…" maxlength="2000"></textarea>
+    <button class="btn btn--primary btn--sm" type="submit">Post comment</button>
+  </form>
+  <div class="s-comment-list" data-comment-list>
+    <p class="muted small">Loading comments…</p>
+  </div>
+</section>
+
+{% if related %}
+<section class="s-section">
+  <div class="s-section__head"><h2>More from {{ author.display_name }}</h2></div>
+  <div class="s-grid s-grid--compact">
+    {% for item in related %}
+    <a class="s-card" href="{{ url_for('social.blog_page', blog_id=item.id) }}">
+      <div class="s-card__body">
+        <h3>{{ item.title }}</h3>
+        <p>{{ item.excerpt|truncate(80) }}</p>
+        <div class="s-meta"><span>{{ item.reading_minutes }} min read</span><span>·</span><span>{{ item.likes }} likes</span></div>
+      </div>
+    </a>
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+{% endblock %}
+
+{% block page_script %}
+<script>
+  window.BreadgramSocial = {
+    page: 'blog',
+    blogId: {{ blog.id|tojson }},
+    targetId: {{ blog.id|tojson }},
+    targetType: 'blog',
+    meId: {{ me.id|tojson }}
+  };
+</script>
+{% endblock %}

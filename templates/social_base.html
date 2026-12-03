@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>{% block title %}Breadgram{% endblock %} · Breadgram</title>
+  <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" type="image/svg+xml">
+  <link rel="stylesheet" href="{{ asset('style.css') }}">
+  <link rel="stylesheet" href="{{ asset('social.css') }}">
+  <script>
+    (function () {
+      var theme = 'light';
+      try { theme = localStorage.getItem('breadgram-theme') || 'light'; } catch (e) {}
+      document.documentElement.setAttribute('data-theme', theme);
+    })();
+  </script>
+  {% block page_script %}{% endblock %}
+</head>
+<body class="s-body">
+  <div class="s-shell">
+    <aside class="s-rail">
+      <a class="s-brand" href="{{ url_for('chat_page') }}">
+        <img src="{{ url_for('static', filename='breadgram-icon.svg') }}" alt="" width="30" height="30">
+        <span>Breadgram</span>
+      </a>
+      <nav class="s-nav">
+        <a class="s-nav__item {{ 'is-active' if nav_active == 'chats' }}" href="{{ url_for('chat_page') }}">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 21l1.9-5.4A8 8 0 1 1 21 12z"/></svg>
+          <span>Chats</span>
+        </a>
+        <a class="s-nav__item {{ 'is-active' if nav_active == 'blogs' }}" href="{{ url_for('social.blogs_page') }}">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h9l5 5v11H5z"/><path d="M14 4v5h5M8 13h8M8 17h6"/></svg>
+          <span>Blogs</span>
+        </a>
+        <a class="s-nav__item {{ 'is-active' if nav_active == 'universe' }}" href="{{ url_for('social.universe_page') }}">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4a13 13 0 0 1 0 16 13 13 0 0 1 0-16z"/></svg>
+          <span>Universe</span>
+        </a>
+        <a class="s-nav__item {{ 'is-active' if nav_active == 'profile' }}" href="{{ url_for('social.creator_page', username=me.username) }}">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.4"/><path d="M5 20a7 7 0 0 1 14 0"/></svg>
+          <span>Profile</span>
+        </a>
+        <a class="s-nav__item" href="{{ url_for('chat_page') }}#settings">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1l2-1.5-2-3.4-2.3 1a7 7 0 0 0-1.7-1L14.6 3h-4l-.4 2.6a7 7 0 0 0-1.7 1l-2.3-1-2 3.4L6 11a7 7 0 0 0 0 2l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 1.7 1l.4 2.6h4l.4-2.6a7 7 0 0 0 1.7-1l2.3 1 2-3.4-2-1.5c.06-.33.1-.66.1-1z"/></svg>
+          <span>Settings</span>
+        </a>
+        {% if me and me.is_platform_admin %}
+        <a class="s-nav__item {{ 'is-active' if nav_active == 'admin' }}" href="{{ url_for('social.admin_page') }}">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v6c0 4-3 7-7 9-4-2-7-5-7-9V6z"/><path d="M9 12l2 2 4-4"/></svg>
+          <span>Admin</span>
+        </a>
+        {% endif %}
+      </nav>
+      <div class="s-rail__foot">
+        <img class="s-avatar s-avatar--sm" src="{{ me.avatar_url or url_for('static', filename='favicon.svg') }}" alt="">
+        <div>
+          <strong>{{ me.display_name }}</strong>
+          <small>@{{ me.username }}</small>
+        </div>
+      </div>
+    </aside>
+
+    <main class="s-main">
+      <header class="s-topbar">
+        <form class="s-search" action="{{ url_for('social.blogs_page') }}" method="get" role="search">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4 4"/></svg>
+          <input type="search" name="q" placeholder="Search blogs, people, tags" value="{{ request.args.get('q', '') }}">
+        </form>
+        <div class="s-topbar__actions">
+          <a class="btn btn--ghost btn--sm" href="{{ url_for('social.universe_page') }}">Universe</a>
+          <a class="btn btn--primary btn--sm" href="{{ url_for('social.blog_editor_page') }}">Write a blog</a>
+          <button class="icon-btn" type="button" id="themeToggle" aria-label="Toggle theme">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6l1.4 1.4M17 17l1.4 1.4M18.4 5.6L17 7M7 17l-1.4 1.4"/><circle cx="12" cy="12" r="4"/></svg>
+          </button>
+        </div>
+      </header>
+
+      {% if pinned_announcement %}
+      <div class="s-banner s-banner--{{ pinned_announcement.level }}">
+        <span class="s-banner__tag">Official</span>
+        <strong>{{ pinned_announcement.title }}</strong>
+        <span class="s-banner__body">{{ pinned_announcement.body_html|safe_article|striptags|truncate(120) }}</span>
+      </div>
+      {% endif %}
+
+      {% with messages = get_flashed_messages() %}
+        {% if messages %}
+          <div class="s-flash">{{ messages[0] }}</div>
+        {% endif %}
+      {% endwith %}
+
+      {% block content %}{% endblock %}
+    </main>
+  </div>
+
+  <div class="s-toast" id="toast" hidden></div>
+  <script src="{{ url_for('static', filename='socket.io.min.js') }}"></script>
+  <script src="{{ asset('social.js') }}"></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

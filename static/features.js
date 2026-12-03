@@ -566,8 +566,12 @@
       row.appendChild(avatarBtn);
       var body = el('span', { class: 'member__body' });
       var name = el('strong', { text: member.display_name });
-      if (group.admins.indexOf(member.id) >= 0) {
-        name.appendChild(el('span', { class: 'tag', text: member.id === group.creator_id ? 'creator' : 'admin' }));
+      var role = member.role || (group.admins.indexOf(member.id) >= 0 ? 'admin' : 'member');
+      if (role !== 'member') {
+        name.appendChild(el('span', { class: 'tag', text: role }));
+      }
+      if (member.muted_until) {
+        name.appendChild(el('span', { class: 'tag tag--muted', text: 'muted' }));
       }
       body.appendChild(name);
       body.appendChild(el('small', { text: member.online ? 'online' : '@' + member.username }));
@@ -625,11 +629,34 @@
       inviteRow.addEventListener('click', function () { copyInvite(group); });
       actions.appendChild(inviteRow);
 
+      var resetRow = el('button', { class: 'row-action', type: 'button' });
+      resetRow.innerHTML = icon('refresh');
+      resetRow.appendChild(el('span', { text: 'Reset invite link' }));
+      resetRow.addEventListener('click', function () {
+        B.confirmDialog({
+          title: 'Reset invite link?',
+          text: 'The previous link stops working immediately.',
+          ok: 'Reset'
+        }).then(function (ok) {
+          if (!ok) return;
+          api('/api/groups/' + encodeURIComponent(group.id) + '/invite', { method: 'POST', body: { expires_in_hours: 0 } })
+            .then(function () { copyInvite(group); toast('New invite link created.', 'success'); })
+            .catch(function (error) { toast(error.message, 'error'); });
+        });
+      });
+      actions.appendChild(resetRow);
+
       var editRow = el('button', { class: 'row-action', type: 'button' });
       editRow.innerHTML = icon('edit');
       editRow.appendChild(el('span', { text: 'Edit group' }));
       editRow.addEventListener('click', function () { openGroupEdit(group); });
       actions.appendChild(editRow);
+    }
+
+    if (group.is_admin) {
+      host.appendChild(buildGroupSettings(group));
+      host.appendChild(buildJoinRequests(group));
+      host.appendChild(buildGroupActivity(group));
     }
 
     var leaveRow = el('button', { class: 'row-action row-action--danger', type: 'button' });
@@ -640,6 +667,171 @@
     host.appendChild(actions);
 
     loadGallery(conv.id, '#groupGallery', '#groupGalleryEmpty');
+  }
+
+  function buildGroupSettings(group) {
+    var section = el('section', { class: 'info-block' });
+    section.appendChild(el('h4', { text: 'Permissions' }));
+
+    var perms = group.permissions || {};
+    var labels = {
+      send_messages: 'Send messages',
+      send_attachments: 'Send files',
+      send_media: 'Send photos & video',
+      create_polls: 'Create polls',
+      start_calls: 'Start calls',
+      mention_everyone: 'Mention everyone',
+      add_members: 'Add members',
+      edit_info: 'Edit group info',
+      pin_messages: 'Pin messages'
+    };
+    var choices = {
+      send_messages: ['everyone', 'admins'],
+      send_attachments: ['everyone', 'admins'],
+      send_media: ['everyone', 'admins'],
+      create_polls: ['everyone', 'admins'],
+      start_calls: ['everyone', 'admins'],
+      mention_everyone: ['everyone', 'admins'],
+      add_members: ['everyone', 'admins'],
+      edit_info: ['admins', 'owner'],
+      pin_messages: ['everyone', 'moderators', 'admins']
+    };
+    var draft = {};
+    Object.keys(labels).forEach(function (key) {
+      draft[key] = perms[key] || 'admins';
+      var row = el('label', { class: 'setting-row' });
+      row.appendChild(el('span', { text: labels[key] }));
+      var select = el('select', { class: 'select select--sm' });
+      choices[key].forEach(function (value) {
+        var option = el('option', { value: value, text: value });
+        if (draft[key] === value) option.selected = true;
+        select.appendChild(option);
+      });
+      select.addEventListener('change', function () { draft[key] = select.value; });
+      row.appendChild(select);
+      section.appendChild(row);
+    });
+
+    var slowRow = el('label', { class: 'setting-row' });
+    slowRow.appendChild(el('span', { text: 'Slow mode' }));
+    var slow = el('select', { class: 'select select--sm' });
+    [[0, 'Off'], [5, '5s'], [10, '10s'], [30, '30s'], [60, '1 min'], [300, '5 min']].forEach(function (pair) {
+      var option = el('option', { value: String(pair[0]), text: pair[1] });
+      if ((group.slow_mode || 0) === pair[0]) option.selected = true;
+      slow.appendChild(option);
+    });
+    slowRow.appendChild(slow);
+    section.appendChild(slowRow);
+
+    var flags = {
+      read_only: 'Read-only group',
+      announcement_mode: 'Announcement mode',
+      require_approval: 'Approve join requests'
+    };
+    var toggles = {};
+    Object.keys(flags).forEach(function (key) {
+      toggles[key] = !!group[key];
+      var row = el('label', { class: 'setting-row' });
+      row.appendChild(el('span', { text: flags[key] }));
+      var input = el('input', { type: 'checkbox', class: 'switch' });
+      input.checked = toggles[key];
+      input.addEventListener('change', function () { toggles[key] = input.checked; });
+      row.appendChild(input);
+      section.appendChild(row);
+    });
+
+    var save = el('button', { class: 'btn btn--primary btn--sm', type: 'button', text: 'Save permissions' });
+    save.addEventListener('click', function () {
+      api('/api/groups/' + encodeURIComponent(group.id), {
+        method: 'PATCH',
+        body: {
+          permissions: draft,
+          slow_mode: Number(slow.value),
+          read_only: toggles.read_only,
+          announcement_mode: toggles.announcement_mode,
+          require_approval: toggles.require_approval
+        }
+      }).then(function (data) {
+        S.activeConv.group = data.group;
+        renderGroupInfo(S.activeConv);
+        toast('Group settings saved.', 'success');
+      }).catch(function (error) { toast(error.message, 'error'); });
+    });
+    section.appendChild(save);
+    return section;
+  }
+
+  function buildJoinRequests(group) {
+    var requests = group.join_requests || [];
+    var section = el('section', { class: 'info-block' });
+    var head = el('div', { class: 'info-block__head' });
+    head.appendChild(el('h4', { text: 'Join requests (' + requests.length + ')' }));
+    section.appendChild(head);
+    if (!requests.length) {
+      section.appendChild(el('p', { class: 'muted small', text: 'Nobody is waiting to join.' }));
+      return section;
+    }
+    requests.forEach(function (request) {
+      var row = el('div', { class: 'member' });
+      row.appendChild(userAvatar(request.user));
+      var body = el('span', { class: 'member__body' });
+      body.appendChild(el('strong', { text: request.user.display_name }));
+      body.appendChild(el('small', { text: '@' + request.user.username }));
+      row.appendChild(body);
+      var actions = el('span', { class: 'member__actions' });
+      var approve = el('button', { class: 'btn btn--primary btn--xs', type: 'button', text: 'Approve' });
+      var deny = el('button', { class: 'btn btn--ghost btn--xs', type: 'button', text: 'Decline' });
+      approve.addEventListener('click', function () { decideRequest(group, request.id, 'approve'); });
+      deny.addEventListener('click', function () { decideRequest(group, request.id, 'deny'); });
+      actions.appendChild(approve);
+      actions.appendChild(deny);
+      row.appendChild(actions);
+      section.appendChild(row);
+    });
+    return section;
+  }
+
+  function decideRequest(group, requestId, action) {
+    api('/api/groups/' + encodeURIComponent(group.id) + '/requests/' + encodeURIComponent(requestId), {
+      method: 'POST', body: { action: action }
+    }).then(function () {
+      toast(action === 'approve' ? 'Member added.' : 'Request declined.', 'success');
+      refreshActiveGroup();
+    }).catch(function (error) { toast(error.message, 'error'); });
+  }
+
+  function buildGroupActivity(group) {
+    var section = el('section', { class: 'info-block' });
+    var head = el('div', { class: 'info-block__head' });
+    head.appendChild(el('h4', { text: 'Recent activity' }));
+    var toggle = el('button', { class: 'link-btn', type: 'button', text: 'Show' });
+    head.appendChild(toggle);
+    section.appendChild(head);
+    var list = el('ul', { class: 'activity-list', hidden: true });
+    section.appendChild(list);
+    toggle.addEventListener('click', function () {
+      if (!list.hidden) {
+        list.hidden = true;
+        toggle.textContent = 'Show';
+        return;
+      }
+      api('/api/groups/' + encodeURIComponent(group.id) + '/activity').then(function (data) {
+        list.replaceChildren();
+        (data.activity || []).slice(0, 20).forEach(function (row) {
+          var item = el('li', { class: 'activity' });
+          item.appendChild(el('strong', { text: row.actor.display_name }));
+          item.appendChild(el('span', { text: ' ' + row.action.replace(/_/g, ' ') + (row.detail ? ' · ' + row.detail : '') }));
+          item.appendChild(el('small', { text: B.shortStamp(row.created_at) }));
+          list.appendChild(item);
+        });
+        if (!data.activity || !data.activity.length) {
+          list.appendChild(el('li', { class: 'muted small', text: 'Nothing recorded yet.' }));
+        }
+        list.hidden = false;
+        toggle.textContent = 'Hide';
+      }).catch(function (error) { toast(error.message, 'error'); });
+    });
+    return section;
   }
 
   function openMemberMenu(group, member, anchor) {
@@ -654,15 +846,38 @@
     }
 
     var isAdmin = group.admins.indexOf(member.id) >= 0;
+    var myRole = group.viewer_role || (group.is_creator ? 'owner' : 'member');
     item('View profile', 'user', function () { openProfile(member.id); });
+
+    function setRole(role, label) {
+      api('/api/groups/' + encodeURIComponent(group.id) + '/admins', {
+        method: 'POST', body: { user_id: member.id, role: role }
+      }).then(function (data) {
+        S.activeConv.group = data.group;
+        renderGroupInfo(S.activeConv);
+        toast(label, 'success');
+      }).catch(function (error) { toast(error.message, 'error'); });
+    }
+
     if (member.id !== group.creator_id) {
-      item(isAdmin ? 'Dismiss as admin' : 'Make admin', 'shield', function () {
-        api('/api/groups/' + encodeURIComponent(group.id) + '/admins', {
-          method: 'POST', body: { user_id: member.id, admin: !isAdmin }
+      if (myRole === 'owner') {
+        item(isAdmin ? 'Dismiss as admin' : 'Make admin', 'shield', function () {
+          setRole(isAdmin ? 'member' : 'admin', isAdmin ? 'Admin removed.' : 'Promoted to admin.');
+        });
+      }
+      if (myRole === 'owner' || myRole === 'admin') {
+        item(member.role === 'moderator' ? 'Remove moderator' : 'Make moderator', 'shield', function () {
+          setRole(member.role === 'moderator' ? 'member' : 'moderator',
+            member.role === 'moderator' ? 'Moderator removed.' : 'Promoted to moderator.');
+        });
+      }
+      item(member.muted_until ? 'Unmute member' : 'Mute for 1 hour', 'bell-off', function () {
+        api('/api/groups/' + encodeURIComponent(group.id) + '/members/' + encodeURIComponent(member.id) + '/mute', {
+          method: 'POST', body: { minutes: member.muted_until ? 0 : 60 }
         }).then(function (data) {
           S.activeConv.group = data.group;
           renderGroupInfo(S.activeConv);
-          toast(isAdmin ? 'Admin removed.' : 'Promoted to admin.', 'success');
+          toast(member.muted_until ? 'Member unmuted.' : 'Member muted for 1 hour.', 'success');
         }).catch(function (error) { toast(error.message, 'error'); });
       });
       item('Remove from group', 'user-minus', function () {

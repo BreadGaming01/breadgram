@@ -1,0 +1,238 @@
+{% extends "social_base.html" %}
+{% block title %}Universe{% endblock %}
+
+{% block content %}
+<section class="s-section s-hero">
+  <div>
+    <h1>Breadgram Universe</h1>
+    <p class="muted">Everything published across Breadgram — announcements, galleries, blogs and community updates.</p>
+  </div>
+  <div class="s-section__actions">
+    <a class="btn btn--ghost btn--sm" href="{{ url_for('social.post_composer_page') }}?kind=poll">New poll</a>
+    <a class="btn btn--ghost btn--sm" href="{{ url_for('social.post_composer_page') }}?kind=event">New event</a>
+    <a class="btn btn--primary" href="{{ url_for('social.post_composer_page') }}">Create a post</a>
+  </div>
+</section>
+
+{% if official %}
+<section class="s-section">
+  <div class="s-section__head"><h2>Official announcements</h2><span class="muted small">From the Breadgram team</span></div>
+  <div class="s-carousel" data-carousel>
+    <div class="s-carousel__head">
+      <span class="muted small">{{ official|length }} recent</span>
+      <div class="s-carousel__nav">
+        <button class="icon-btn" type="button" data-carousel-prev aria-label="Scroll left">&#8592;</button>
+        <button class="icon-btn" type="button" data-carousel-next aria-label="Scroll right">&#8594;</button>
+      </div>
+    </div>
+    <div class="s-carousel__track">
+      {% for item in official %}
+      <article class="s-card s-card--official s-card--wide s-level--{{ item.level }}">
+        <div class="s-card__body">
+          <div class="s-meta">
+            <span class="s-chip s-chip--official">Official</span>
+            <span>{{ item.level|capitalize }}</span>
+            <span>·</span>
+            <span>{{ item.created_at|time_ago }}</span>
+            {% if item.pinned %}<span class="s-chip s-chip--pinned">Pinned</span>{% endif %}
+          </div>
+          <h3>{{ item.title }}</h3>
+          <div class="s-prose s-prose--clamp">{{ item.body_html|safe_article }}</div>
+        </div>
+      </article>
+      {% endfor %}
+    </div>
+  </div>
+</section>
+{% endif %}
+
+{% if trending_blogs %}
+<section class="s-section">
+  <div class="s-section__head"><h2>Trending blogs</h2><a class="btn btn--ghost btn--sm" href="{{ url_for('social.blogs_page') }}">All blogs</a></div>
+  <div class="s-carousel" data-carousel>
+    <div class="s-carousel__head">
+      <span class="muted small">Most read this week</span>
+      <div class="s-carousel__nav">
+        <button class="icon-btn" type="button" data-carousel-prev aria-label="Scroll left">&#8592;</button>
+        <button class="icon-btn" type="button" data-carousel-next aria-label="Scroll right">&#8594;</button>
+      </div>
+    </div>
+    <div class="s-carousel__track">
+      {% for blog in trending_blogs %}
+      <a class="s-card" href="{{ url_for('social.blog_page', blog_id=blog.id) }}">
+        <div class="s-card__cover" style="{% if blog.cover_url %}background-image:url('{{ blog.cover_url }}'){% endif %}">
+          {% if not blog.cover_url %}<span>{{ blog.title[:1]|upper }}</span>{% endif %}
+        </div>
+        <div class="s-card__body">
+          <h3>{{ blog.title }}</h3>
+          <div class="s-meta"><span>{{ blog.author.display_name }}</span><span>·</span><span>{{ blog.reading_minutes }} min</span><span>·</span><span>{{ blog.views }} views</span></div>
+        </div>
+      </a>
+      {% endfor %}
+    </div>
+  </div>
+</section>
+{% endif %}
+
+{% if creators %}
+<section class="s-section">
+  <div class="s-section__head"><h2>Featured creators</h2></div>
+  <div class="s-carousel" data-carousel>
+    <div class="s-carousel__head">
+      <span class="muted small">People worth following</span>
+      <div class="s-carousel__nav">
+        <button class="icon-btn" type="button" data-carousel-prev aria-label="Scroll left">&#8592;</button>
+        <button class="icon-btn" type="button" data-carousel-next aria-label="Scroll right">&#8594;</button>
+      </div>
+    </div>
+    <div class="s-carousel__track">
+      {% for creator in creators %}
+      <a class="s-card s-card--person" href="{{ url_for('social.creator_page', username=creator.username) }}">
+        <img class="s-avatar s-avatar--lg" src="{{ creator.avatar_url or url_for('static', filename='favicon.svg') }}" alt="">
+        <h3>{{ creator.display_name }}</h3>
+        <span class="muted small">@{{ creator.username }}</span>
+        <span class="s-meta">{{ creator.followers }} followers</span>
+      </a>
+      {% endfor %}
+    </div>
+  </div>
+</section>
+{% endif %}
+
+<section class="s-section">
+  <div class="s-section__head">
+    <h2>Latest posts</h2>
+    <div class="s-filters" data-feed-filters>
+      <button class="s-filter is-active" type="button" data-filter="latest">Latest</button>
+      <button class="s-filter" type="button" data-filter="trending">Trending</button>
+      <button class="s-filter" type="button" data-filter="official">Official</button>
+      <button class="s-filter" type="button" data-filter="images">Images</button>
+      <button class="s-filter" type="button" data-filter="videos">Videos</button>
+      <button class="s-filter" type="button" data-filter="following">Following</button>
+    </div>
+  </div>
+
+  <div class="s-feed" data-feed>
+    {% for post in posts %}
+    <article class="s-post" data-post-id="{{ post.id }}">
+      <header class="s-post__head">
+        <a class="s-author" href="{{ url_for('social.creator_page', username=post.author.username) }}">
+          <img class="s-avatar" src="{{ post.author.avatar_url or url_for('static', filename='favicon.svg') }}" alt="">
+          <span><strong>{{ post.author.display_name }}</strong><small>@{{ post.author.username }} · {{ post.published_at|time_ago }}</small></span>
+        </a>
+        <div class="s-post__badges">
+          {% if post.official %}<span class="s-chip s-chip--official">Official</span>{% endif %}
+          {% if post.pinned %}<span class="s-chip s-chip--pinned">Pinned</span>{% endif %}
+        </div>
+      </header>
+      <h2 class="s-post__title">{{ post.title }}</h2>
+      <div class="s-prose">{{ post.body_html|safe_article }}</div>
+      {% if post.media %}
+      <div class="s-media s-media--{{ post.media|length }}">
+        {% for item in post.media %}
+          {% if item.kind == 'video' %}
+          <video src="{{ item.url }}" controls preload="metadata"></video>
+          {% else %}
+          <img src="{{ item.url }}" alt="">
+          {% endif %}
+        {% endfor %}
+      </div>
+      {% endif %}
+      {% if post.tags %}<div class="s-tags">{% for tag in post.tags %}<span class="s-chip">#{{ tag }}</span>{% endfor %}</div>{% endif %}
+      <footer class="s-post__foot">
+        <button class="s-action {{ 'is-active' if post.liked }}" type="button" data-like-post="{{ post.id }}">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20s-7-4.4-7-9a4 4 0 0 1 7-2.6A4 4 0 0 1 19 11c0 4.6-7 9-7 9z"/></svg>
+          <span data-like-count>{{ post.likes }}</span>
+        </button>
+        <button class="s-action" type="button" data-toggle-comments="{{ post.id }}">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 21l1.9-5.4A8 8 0 1 1 21 12z"/></svg>
+          <span data-comment-count>{{ post.comments }}</span>
+        </button>
+        <button class="s-action" type="button" data-reaction-post="{{ post.id }}" data-emoji="🔥">🔥 <span data-react-count>{{ post.reactions.get('🔥', 0) }}</span></button>
+        <button class="s-action" type="button" data-share-url="{{ request.url }}#post-{{ post.id }}">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12v7h16v-7M12 3v12M8 7l4-4 4 4"/></svg>
+          Share
+        </button>
+        <button class="s-action {{ 'is-active' if post.bookmarked }}" type="button" data-bookmark data-target-type="post" data-target-id="{{ post.id }}">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18l-6-4-6 4z"/></svg>
+          Save
+        </button>
+        <button class="s-action s-action--muted" type="button" data-report data-target-type="post" data-target-id="{{ post.id }}">Report</button>
+      </footer>
+      <div class="s-comments s-comments--inline" data-comments-for="post" data-target-id="{{ post.id }}" hidden>
+        <div class="s-comment-list" data-comment-list></div>
+        <form class="s-comment-form" data-comment-form>
+          <textarea name="body" rows="2" placeholder="Write a comment…" maxlength="2000"></textarea>
+          <button class="btn btn--primary btn--sm" type="submit">Comment</button>
+        </form>
+      </div>
+    </article>
+    {% endfor %}
+    {% if not posts %}
+    <div class="s-empty">
+      <h3>The Universe is quiet</h3>
+      <p>Be the first to publish something.</p>
+      <a class="btn btn--primary" href="{{ url_for('social.post_composer_page') }}">Create a post</a>
+    </div>
+    {% endif %}
+  </div>
+</section>
+
+{% if events or polls %}
+<section class="s-columns">
+  {% if events %}
+  <div class="s-section">
+    <div class="s-section__head"><h2>Community events</h2></div>
+    <div class="s-list">
+      {% for event in events %}
+      <article class="s-event">
+        <div class="s-event__date">{{ event.starts_at[:10] }}</div>
+        <div>
+          <h3>{{ event.title }}</h3>
+          <p class="muted small">{{ event.description|truncate(110) }}</p>
+          <div class="s-meta"><span>{{ event.location or 'Online' }}</span><span>·</span><span>{{ event.interested }} interested</span></div>
+        </div>
+        <button class="btn btn--ghost btn--sm" type="button" data-event-interest="{{ event.id }}" data-going="{{ '1' if event.going else '0' }}">
+          {{ 'Going' if event.going else 'Interested' }}
+        </button>
+      </article>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
+
+  {% if polls %}
+  <div class="s-section">
+    <div class="s-section__head"><h2>Community polls</h2></div>
+    <div class="s-list">
+      {% for poll in polls %}
+      <div class="s-poll" data-poll-id="{{ poll.id }}">
+        <h3>{{ poll.question }}</h3>
+        <div class="s-poll__options">
+          {% for option in poll.options %}
+          <button class="s-poll__option {{ 'is-chosen' if option.id in poll.my_votes }}" type="button" data-vote="{{ option.id }}">
+            <span class="s-poll__label">{{ option.text }}</span>
+            <span class="s-poll__bar"><span style="width: {{ ((option.votes / poll.total_votes * 100) if poll.total_votes else 0)|round(1) }}%"></span></span>
+            <span class="s-poll__count">{{ option.votes }}</span>
+          </button>
+          {% endfor %}
+        </div>
+        <p class="muted small">{{ poll.total_votes }} votes{% if poll.expires_at %} · closes {{ poll.expires_at[:10] }}{% endif %}</p>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
+</section>
+{% endif %}
+{% endblock %}
+
+{% block page_script %}
+<script>
+  window.BreadgramSocial = {
+    page: 'universe',
+    meId: {{ me.id|tojson }},
+    isAdmin: {{ 'true' if me.is_platform_admin else 'false' }}
+  };
+</script>
+{% endblock %}

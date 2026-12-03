@@ -1012,8 +1012,15 @@
         state.activeConv = findConversation(state.activeId) || state.activeConv;
         updateHeader();
       }
-      if (!state.activeId && state.conversations.length && window.innerWidth > 820) {
-        openConversation(state.conversations[0].id);
+      var params = new URLSearchParams(window.location.search);
+      var wanted = params.get('c');
+      var target = wanted && state.conversations.some(function (c) { return c.id === wanted; }) ? wanted : null;
+      if (!state.activeId && (target || (state.conversations.length && window.innerWidth > 820))) {
+        openConversation(target || state.conversations[0].id);
+      }
+      if (params.get('panel') === 'info' && state.activeId) {
+        var panel = $('#infoPanel');
+        if (panel.hidden) $('#peerInfoBtn').click();
       }
     });
 
