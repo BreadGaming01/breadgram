@@ -1,0 +1,96 @@
+{% extends "social_base.html" %}
+{% block title %}{{ 'Edit article' if blog else 'New article' }}{% endblock %}
+
+{% block content %}
+<section class="s-editor" data-editor="blog" data-blog-id="{{ blog.id if blog else '' }}">
+  <header class="s-editor__head">
+    <div>
+      <h1>{{ 'Edit article' if blog else 'New article' }}</h1>
+      <p class="muted small">Drafts are private. Publishing shares it with everyone on Breadgram.</p>
+    </div>
+    <div class="s-editor__actions">
+      <span class="s-editor__status" data-editor-status>{{ 'Draft' if blog and blog.status == 'draft' else ('Published' if blog else 'New') }}</span>
+      <button class="btn btn--ghost" type="button" data-save="draft">Save draft</button>
+      <button class="btn btn--primary" type="button" data-save="published">Publish</button>
+    </div>
+  </header>
+
+  <div class="s-editor__grid">
+    <div class="s-editor__main">
+      <input class="s-title-input" type="text" name="title" maxlength="140" placeholder="Article title"
+             value="{{ blog.title if blog and blog.status == 'published' else (blog.title if blog and blog.title != 'Untitled draft' else '') }}">
+      <input class="s-subtitle-input" type="text" name="subtitle" maxlength="180" placeholder="Optional subtitle or standfirst"
+             value="{{ blog.subtitle if blog else '' }}">
+
+      <div class="s-toolbar" role="toolbar" aria-label="Formatting">
+        <button type="button" data-cmd="bold" title="Bold"><b>B</b></button>
+        <button type="button" data-cmd="italic" title="Italic"><i>I</i></button>
+        <button type="button" data-cmd="underline" title="Underline"><u>U</u></button>
+        <span class="s-toolbar__sep"></span>
+        <button type="button" data-block="h2" title="Heading">H2</button>
+        <button type="button" data-block="h3" title="Subheading">H3</button>
+        <button type="button" data-block="p" title="Paragraph">P</button>
+        <button type="button" data-block="blockquote" title="Quote">&ldquo;</button>
+        <button type="button" data-block="pre" title="Code block">{ }</button>
+        <span class="s-toolbar__sep"></span>
+        <button type="button" data-cmd="insertUnorderedList" title="Bulleted list">•</button>
+        <button type="button" data-cmd="insertOrderedList" title="Numbered list">1.</button>
+        <button type="button" data-insert="link" title="Link">Link</button>
+        <button type="button" data-insert="image" title="Image">Image</button>
+        <button type="button" data-insert="hr" title="Divider">—</button>
+        <span class="s-toolbar__sep"></span>
+        <button type="button" data-toggle-source title="HTML source">&lt;/&gt;</button>
+        <button type="button" data-toggle-preview title="Preview">Preview</button>
+      </div>
+
+      <div class="s-editor__surface">
+        <div class="s-prose s-editor__content" contenteditable="true" data-editor-content spellcheck="true">{{ blog.content_html|safe_article if blog else '' }}</div>
+        <textarea class="s-editor__source" data-editor-source hidden spellcheck="false"></textarea>
+        <div class="s-prose s-editor__preview" data-editor-preview hidden></div>
+      </div>
+
+      <div class="s-editor__meta">
+        <label>Category
+          <input type="text" name="category" maxlength="40" placeholder="e.g. Travel, Engineering" value="{{ blog.category if blog else '' }}">
+        </label>
+        <label>Tags
+          <input type="text" name="tags" placeholder="comma, separated, tags" value="{{ (blog.tags|join(', ')) if blog else '' }}">
+        </label>
+      </div>
+    </div>
+
+    <aside class="s-editor__side">
+      <div class="s-panel">
+        <h3>Cover image</h3>
+        <div class="s-cover-preview" data-cover-preview style="{% if blog and blog.cover_url %}background-image:url('{{ blog.cover_url }}'){% endif %}">
+          {% if not blog or not blog.cover_url %}<span>No cover yet</span>{% endif %}
+        </div>
+        <label class="btn btn--ghost btn--sm s-upload">
+          Upload cover
+          <input type="file" accept="image/*" hidden data-cover-input>
+        </label>
+        <p class="muted small">Recommended 1200×630. Images are stored on this server.</p>
+      </div>
+      <div class="s-panel">
+        <h3>Publishing</h3>
+        <p class="muted small">Sanitised HTML is stored. Scripts, event handlers and unknown tags are removed automatically.</p>
+        {% if blog %}
+        <a class="btn btn--ghost btn--sm" href="{{ url_for('social.blog_page', blog_id=blog.id) }}">View article</a>
+        <button class="btn btn--danger btn--sm" type="button" data-delete-blog="{{ blog.id }}">Delete</button>
+        {% endif %}
+      </div>
+    </aside>
+  </div>
+</section>
+{% endblock %}
+
+{% block page_script %}
+<script>
+  window.BreadgramSocial = {
+    page: 'editor',
+    blogId: {{ (blog.id if blog else '')|tojson }},
+    coverUrl: {{ (blog.cover_url if blog else '')|tojson }},
+    meId: {{ me.id|tojson }}
+  };
+</script>
+{% endblock %}

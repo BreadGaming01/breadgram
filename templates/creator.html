@@ -1,0 +1,91 @@
+{% extends "social_base.html" %}
+{% block title %}{{ creator.display_name }}{% endblock %}
+
+{% block content %}
+<section class="s-profile">
+  <div class="s-profile__cover"></div>
+  <div class="s-profile__head">
+    <img class="s-avatar s-avatar--xl" src="{{ creator.avatar_url or url_for('static', filename='favicon.svg') }}" alt="">
+    <div class="s-profile__info">
+      <h1>{{ creator.display_name }}</h1>
+      <p class="muted">@{{ creator.username }}{% if creator.role in ['admin', 'owner'] %} · <span class="s-chip s-chip--official">Breadgram staff</span>{% endif %}</p>
+      {% if creator.bio %}<p class="s-profile__bio">{{ creator.bio }}</p>{% endif %}
+      <div class="s-profile__stats">
+        <span><strong>{{ blogs|length }}</strong> blogs</span>
+        <span><strong>{{ posts|length }}</strong> posts</span>
+        <span><strong>{{ creator.followers }}</strong> followers</span>
+        <span><strong>{{ creator.following }}</strong> following</span>
+        <span><strong>{{ likes_received }}</strong> likes received</span>
+      </div>
+      <p class="muted small">Joined {{ creator.created_at[:10] if creator.created_at else '—' }}{% if creator.last_seen %} · last seen {{ creator.last_seen|time_ago }}{% endif %}</p>
+    </div>
+    <div class="s-profile__actions">
+      {% if is_self %}
+      <a class="btn btn--ghost" href="{{ url_for('chat_page') }}">Open chats</a>
+      <a class="btn btn--primary" href="{{ url_for('social.blog_editor_page') }}">Write a blog</a>
+      {% else %}
+      <button class="btn {{ 'btn--ghost' if following else 'btn--primary' }}" type="button" data-follow="{{ creator.id }}" data-following="{{ '1' if following else '0' }}">
+        {{ 'Following' if following else 'Follow' }}
+      </button>
+      <button class="btn btn--ghost" type="button" data-share-url="{{ request.url }}">Share profile</button>
+      <button class="btn btn--ghost" type="button" data-report data-target-type="profile" data-target-id="{{ creator.id }}">Report</button>
+      {% endif %}
+    </div>
+  </div>
+</section>
+
+<section class="s-section">
+  <div class="s-section__head"><h2>Published blogs</h2><span class="muted small">{{ blogs|length }}</span></div>
+  {% if blogs %}
+  <div class="s-grid">
+    {% for blog in blogs %}
+    <a class="s-card" href="{{ url_for('social.blog_page', blog_id=blog.id) }}">
+      <div class="s-card__cover" style="{% if blog.cover_url %}background-image:url('{{ blog.cover_url }}'){% endif %}">
+        {% if not blog.cover_url %}<span>{{ blog.title[:1]|upper }}</span>{% endif %}
+      </div>
+      <div class="s-card__body">
+        <h3>{{ blog.title }}</h3>
+        <p>{{ blog.excerpt|truncate(110) }}</p>
+        <div class="s-meta"><span>{{ blog.published_at|time_ago }}</span><span>·</span><span>{{ blog.likes }} likes</span><span>·</span><span>{{ blog.reading_minutes }} min</span></div>
+      </div>
+    </a>
+    {% endfor %}
+  </div>
+  {% else %}
+  <div class="s-empty"><p>No published blogs yet.</p></div>
+  {% endif %}
+</section>
+
+<section class="s-section">
+  <div class="s-section__head"><h2>Public posts</h2><span class="muted small">{{ posts|length }}</span></div>
+  {% if posts %}
+  <div class="s-feed">
+    {% for post in posts %}
+    <article class="s-post">
+      <h2 class="s-post__title">{{ post.title }}</h2>
+      <div class="s-prose">{{ post.body_html|safe_article }}</div>
+      {% if post.media %}
+      <div class="s-media s-media--{{ post.media|length }}">
+        {% for item in post.media %}
+          {% if item.kind == 'video' %}<video src="{{ item.url }}" controls preload="metadata"></video>
+          {% else %}<img src="{{ item.url }}" alt="">{% endif %}
+        {% endfor %}
+      </div>
+      {% endif %}
+      <footer class="s-post__foot">
+        <span class="muted small">{{ post.published_at|time_ago }} · {{ post.likes }} likes · {{ post.comments }} comments</span>
+      </footer>
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}
+  <div class="s-empty"><p>No public posts yet.</p></div>
+  {% endif %}
+</section>
+{% endblock %}
+
+{% block page_script %}
+<script>
+  window.BreadgramSocial = { page: 'creator', meId: {{ me.id|tojson }} };
+</script>
+{% endblock %}
