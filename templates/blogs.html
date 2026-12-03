@@ -1,0 +1,164 @@
+{% extends "social_base.html" %}
+{% block title %}Blogs{% endblock %}
+
+{% block content %}
+<section class="s-section">
+  <div class="s-section__head">
+    <div>
+      <h1>Breadgram Blogs</h1>
+      <p class="muted">Long-form writing from people on Breadgram. Drafts stay private until you publish.</p>
+    </div>
+    <div class="s-section__actions">
+      <a class="btn btn--primary" href="{{ url_for('social.blog_editor_page') }}">New article</a>
+    </div>
+  </div>
+
+  {% if trending %}
+  <div class="s-carousel" data-carousel>
+    <div class="s-carousel__head">
+      <h2>Trending articles</h2>
+      <div class="s-carousel__nav">
+        <button class="icon-btn" type="button" data-carousel-prev aria-label="Scroll left">&#8592;</button>
+        <button class="icon-btn" type="button" data-carousel-next aria-label="Scroll right">&#8594;</button>
+      </div>
+    </div>
+    <div class="s-carousel__track">
+      {% for blog in trending %}
+      <a class="s-card s-card--wide" href="{{ url_for('social.blog_page', blog_id=blog.id) }}">
+        <div class="s-card__cover" style="{% if blog.cover_url %}background-image:url('{{ blog.cover_url }}'){% endif %}">
+          {% if not blog.cover_url %}<span>{{ blog.title[:1]|upper }}</span>{% endif %}
+        </div>
+        <div class="s-card__body">
+          <span class="s-chip">{{ blog.category or 'Article' }}</span>
+          <h3>{{ blog.title }}</h3>
+          <p>{{ blog.excerpt|truncate(120) }}</p>
+          <div class="s-meta">
+            <img class="s-avatar s-avatar--xs" src="{{ blog.author.avatar_url or url_for('static', filename='favicon.svg') }}" alt="">
+            <span>{{ blog.author.display_name }}</span>
+            <span>·</span>
+            <span>{{ blog.reading_minutes }} min read</span>
+            <span>·</span>
+            <span>{{ blog.likes }} likes</span>
+          </div>
+        </div>
+      </a>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
+
+  {% if followed %}
+  <div class="s-carousel" data-carousel>
+    <div class="s-carousel__head">
+      <h2>From creators you follow</h2>
+      <div class="s-carousel__nav">
+        <button class="icon-btn" type="button" data-carousel-prev aria-label="Scroll left">&#8592;</button>
+        <button class="icon-btn" type="button" data-carousel-next aria-label="Scroll right">&#8594;</button>
+      </div>
+    </div>
+    <div class="s-carousel__track">
+      {% for blog in followed %}
+      <a class="s-card" href="{{ url_for('social.blog_page', blog_id=blog.id) }}">
+        <div class="s-card__cover" style="{% if blog.cover_url %}background-image:url('{{ blog.cover_url }}'){% endif %}">
+          {% if not blog.cover_url %}<span>{{ blog.title[:1]|upper }}</span>{% endif %}
+        </div>
+        <div class="s-card__body">
+          <h3>{{ blog.title }}</h3>
+          <p>{{ blog.excerpt|truncate(90) }}</p>
+          <div class="s-meta"><span>{{ blog.author.display_name }}</span><span>·</span><span>{{ blog.reading_minutes }} min</span></div>
+        </div>
+      </a>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
+</section>
+
+<section class="s-section">
+  <div class="s-section__head">
+    <h2>Latest</h2>
+    <form class="s-filters" method="get">
+      <input type="hidden" name="q" value="{{ request.args.get('q', '') }}">
+      <select name="category" onchange="this.form.submit()">
+        <option value="">All categories</option>
+        {% for category in categories %}
+        <option value="{{ category }}" {{ 'selected' if request.args.get('category') == category }}>{{ category }}</option>
+        {% endfor %}
+      </select>
+    </form>
+  </div>
+
+  {% if blogs %}
+  <div class="s-grid">
+    {% for blog in blogs %}
+    <article class="s-card">
+      <a class="s-card__cover" href="{{ url_for('social.blog_page', blog_id=blog.id) }}" style="{% if blog.cover_url %}background-image:url('{{ blog.cover_url }}'){% endif %}">
+        {% if not blog.cover_url %}<span>{{ blog.title[:1]|upper }}</span>{% endif %}
+      </a>
+      <div class="s-card__body">
+        <div class="s-meta">
+          <a class="s-author" href="{{ url_for('social.creator_page', username=blog.author.username) }}">
+            <img class="s-avatar s-avatar--xs" src="{{ blog.author.avatar_url or url_for('static', filename='favicon.svg') }}" alt="">
+            {{ blog.author.display_name }}
+          </a>
+          <span>·</span>
+          <span>{{ blog.published_at|time_ago }}</span>
+        </div>
+        <h3><a href="{{ url_for('social.blog_page', blog_id=blog.id) }}">{{ blog.title }}</a></h3>
+        <p>{{ blog.excerpt|truncate(140) }}</p>
+        <div class="s-meta s-meta--split">
+          <span>{{ blog.reading_minutes }} min read · {{ blog.views }} views</span>
+          <span>{{ blog.likes }} likes · {{ blog.comments }} comments</span>
+        </div>
+      </div>
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}
+  <div class="s-empty">
+    <h3>No articles yet</h3>
+    <p>Publish the first one — it only takes a title and a paragraph.</p>
+    <a class="btn btn--primary" href="{{ url_for('social.blog_editor_page') }}">Write an article</a>
+  </div>
+  {% endif %}
+</section>
+
+{% if mine or drafts %}
+<section class="s-section">
+  <div class="s-section__head">
+    <h2>Your writing</h2>
+    <span class="muted small">{{ mine|length }} published · {{ drafts|length }} drafts</span>
+  </div>
+  <div class="s-list">
+    {% for blog in mine %}
+    <div class="s-row">
+      <div>
+        <a class="s-row__title" href="{{ url_for('social.blog_page', blog_id=blog.id) }}">{{ blog.title }}</a>
+        <div class="s-meta">
+          <span class="s-chip s-chip--{{ blog.status }}">{{ blog.status }}</span>
+          <span>{{ blog.likes }} likes</span><span>·</span><span>{{ blog.views }} views</span>
+        </div>
+      </div>
+      <div class="s-row__actions">
+        <a class="btn btn--ghost btn--sm" href="{{ url_for('social.blog_editor_page', blog_id=blog.id) }}">Edit</a>
+        <button class="btn btn--ghost btn--sm" type="button" data-delete-blog="{{ blog.id }}">Delete</button>
+      </div>
+    </div>
+    {% endfor %}
+    {% for blog in drafts %}
+    {% if blog not in mine %}
+    <div class="s-row">
+      <div>
+        <a class="s-row__title" href="{{ url_for('social.blog_editor_page', blog_id=blog.id) }}">{{ blog.title }}</a>
+        <div class="s-meta"><span class="s-chip s-chip--draft">draft</span><span>updated {{ blog.updated_at|time_ago }}</span></div>
+      </div>
+      <div class="s-row__actions">
+        <a class="btn btn--ghost btn--sm" href="{{ url_for('social.blog_editor_page', blog_id=blog.id) }}">Continue</a>
+      </div>
+    </div>
+    {% endif %}
+    {% endfor %}
+  </div>
+</section>
+{% endif %}
+{% endblock %}

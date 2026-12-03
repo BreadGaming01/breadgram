@@ -30,6 +30,31 @@ the JSON API and the uploaded files.
 - Responsive layout for phone, tablet and desktop
 - JSON HTTP API designed to be reused by a future Android/mobile client
 
+### Social layer
+
+Breadgram also ships a social side that shares the same accounts, storage and
+session as the messenger:
+
+- **Blogs** — long-form articles with a rich-text editor, cover image, category,
+  tags, drafts, likes, threaded comments and per-author pages
+- **Universe** — a single feed of official announcements, blog highlights,
+  community posts (text, images, video, links), polls and events
+- **Polls** — multi-option polls with live results and one vote per person
+- **Events** — title, description, place, start time, "going / interested" lists
+- **Creator profiles** — `/u/<username>` with follower counts, published writing
+  and recent posts
+- **Moderation** — report posts and comments, an admin queue, user suspension,
+  role changes (owner / admin / moderator / user), official announcements and an
+  activity log
+- **Group administration** — owner/admin/moderator roles, granular permissions
+  (who may post, send files, start calls, mention everyone, pin, edit info),
+  slow mode, read-only groups, announcement-only groups, join requests, mutes and
+  a per-group activity trail
+
+The first account created on a fresh install becomes the platform owner and sees
+`/admin`. Everyone else can read blogs, post in the Universe, comment, vote and
+react.
+
 ## Requirements
 
 - Python 3.9 or newer
@@ -216,6 +241,20 @@ token, returned by login, so a native client never needs cookies.
 | GET | `/api/calls` | Call history |
 | GET | `/api/link-preview?url=` | Preview metadata (server-side fetch, public hosts only) |
 | GET | `/api/health` | Liveness probe |
+| GET | `/api/blogs` | Published articles (`?q=&tag=&category=`) |
+| POST | `/api/blogs` | Create or update an article |
+| GET | `/api/universe/posts` | Community feed (`?tab=latest\|trending\|official\|following`) |
+| POST | `/api/universe/posts` | Create a post, poll or event |
+| GET | `/api/polls/<id>` | Poll with results |
+| POST | `/api/polls/<id>/vote` | Cast one vote |
+| GET | `/api/events/<id>` | Event with attendees |
+| POST | `/api/events/<id>/interest` | `{state: "going"\|"interested"\|"none"}` |
+| POST | `/api/users/<id>/follow` | Follow or unfollow |
+| GET | `/api/admin/overview` | Platform statistics (owner/admin only) |
+| GET | `/api/admin/reports` | Moderation queue |
+| PATCH | `/api/admin/users/<id>` | Role or suspension change |
+| GET | `/api/groups/<id>/activity` | Group audit trail |
+| POST | `/api/groups/<id>/requests/<rid>` | Approve or decline a join request |
 
 Every response is `{"ok": true, "data": ...}` or
 `{"ok": false, "error": {"code": "...", "message": "..."}}`.
@@ -232,19 +271,40 @@ app.py               Flask app: routes, API, Socket.IO handlers, JSON storage
 requirements.txt     pinned dependencies
 data/                JSON database (created at runtime)
 uploads/             user files (profiles/, files/)
+breadgram_social.py  social blueprint: blogs, universe, polls, events, moderation
 templates/
   auth.html          login and registration, one template two modes
   chat.html          the application shell
+  social_base.html   shared shell for the social pages
+  blogs.html         blog index
+  blog_view.html     article page with comments
+  blog_editor.html   article editor
+  universe.html      community feed
+  post_editor.html   post, poll and event composer
+  creator.html       public creator profile
+  admin.html         platform administration
 static/
   style.css          design tokens, light/dark themes, all components
   app.js             chat client: rendering, socket events, composer, uploads
-  features.js        groups, status, contacts, calls list, notifications, settings
+  features.js        groups, group admin, status, contacts, notifications, settings
+  social.js          blogs, universe, polls, events, moderation client
+  social.css         social layout and components
   calls.js           WebRTC session handling, direct and group call UI
   auth.js            login/registration behaviour
   socket.io.min.js   vendored client (no CDN, works offline)
   logo.svg           brand mark
   favicon.svg        app icon
 ```
+
+## Known quirks
+
+- With the built-in Werkzeug server, the Socket.IO WebSocket handshake is hijacked
+  before Flask writes a response, so the console logs a harmless
+  `AssertionError: write() before start_response` line for each upgraded socket.
+  The socket itself is connected; polling is unaffected. Use gunicorn (or any
+  production WSGI server with a WebSocket-capable worker) to keep the log clean.
+- The link-preview fetcher only reaches public hosts; private and loopback
+  addresses are refused on purpose.
 
 ## Security notes
 

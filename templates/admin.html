@@ -1,0 +1,94 @@
+{% extends "social_base.html" %}
+{% block title %}Admin{% endblock %}
+
+{% block content %}
+<section class="s-section">
+  <div class="s-section__head">
+    <div>
+      <h1>Platform administration</h1>
+      <p class="muted small">Signed in as {{ admin.display_name }} · {{ admin.role }}</p>
+    </div>
+    <div class="s-section__actions">
+      <a class="btn btn--ghost btn--sm" href="{{ url_for('social.universe_page') }}">View Universe</a>
+    </div>
+  </div>
+
+  <div class="s-stats" data-admin-stats>
+    <div class="s-stat"><span>Users</span><strong data-stat="users">—</strong><small data-stat="active_24h">— active today</small></div>
+    <div class="s-stat"><span>Groups</span><strong data-stat="groups">—</strong><small data-stat="messages">— messages</small></div>
+    <div class="s-stat"><span>Blogs</span><strong data-stat="blogs">—</strong><small data-stat="drafts">— drafts</small></div>
+    <div class="s-stat"><span>Public posts</span><strong data-stat="posts">—</strong><small data-stat="official">— official</small></div>
+    <div class="s-stat"><span>Media files</span><strong data-stat="media">—</strong><small>stored on this server</small></div>
+    <div class="s-stat s-stat--alert"><span>Open reports</span><strong data-stat="open_reports">—</strong><small>awaiting review</small></div>
+  </div>
+</section>
+
+<section class="s-section">
+  <div class="s-tabs" data-admin-tabs>
+    <button class="s-tab is-active" type="button" data-tab="reports">Reports</button>
+    <button class="s-tab" type="button" data-tab="users">Users</button>
+    <button class="s-tab" type="button" data-tab="announcements">Announcements</button>
+    <button class="s-tab" type="button" data-tab="logs">Activity log</button>
+  </div>
+
+  <div class="s-tabpanel" data-panel="reports">
+    <div class="s-section__head">
+      <h2>Content reports</h2>
+      <div class="s-filters">
+        <button class="s-filter is-active" type="button" data-report-status="open">Open</button>
+        <button class="s-filter" type="button" data-report-status="resolved">Resolved</button>
+        <button class="s-filter" type="button" data-report-status="dismissed">Dismissed</button>
+        <button class="s-filter" type="button" data-report-status="all">All</button>
+      </div>
+    </div>
+    <div class="s-list" data-report-list><p class="muted small">Loading…</p></div>
+  </div>
+
+  <div class="s-tabpanel" data-panel="users" hidden>
+    <div class="s-section__head">
+      <h2>User management</h2>
+      <form class="s-inline-form" data-user-search>
+        <input type="search" name="q" placeholder="Search name, username or email">
+        <button class="btn btn--ghost btn--sm" type="submit">Search</button>
+      </form>
+    </div>
+    <div class="s-list" data-user-list><p class="muted small">Loading…</p></div>
+  </div>
+
+  <div class="s-tabpanel" data-panel="announcements" hidden>
+    <div class="s-section__head"><h2>Official announcements</h2></div>
+    <form class="s-form s-panel" data-announcement-form>
+      <label>Title <input type="text" name="title" maxlength="140" required></label>
+      <label>Body (safe HTML allowed)
+        <textarea name="body_html" rows="6" placeholder="<p>What changed?</p>"></textarea>
+      </label>
+      <div class="s-form__row">
+        <label>Level
+          <select name="level">
+            <option value="normal">Normal</option>
+            <option value="important">Important</option>
+            <option value="maintenance">Maintenance</option>
+            <option value="feature">Feature update</option>
+            <option value="guidelines">Community guidelines</option>
+            <option value="emergency">Emergency notice</option>
+          </select>
+        </label>
+        <label class="s-check"><input type="checkbox" name="pinned"> Pin to every page</label>
+      </div>
+      <button class="btn btn--primary" type="submit">Publish announcement</button>
+    </form>
+    <div class="s-list" data-announcement-list><p class="muted small">Loading…</p></div>
+  </div>
+
+  <div class="s-tabpanel" data-panel="logs" hidden>
+    <div class="s-section__head"><h2>Administration log</h2></div>
+    <div class="s-list" data-log-list><p class="muted small">Loading…</p></div>
+  </div>
+</section>
+{% endblock %}
+
+{% block page_script %}
+<script>
+  window.BreadgramSocial = { page: 'admin', meId: {{ me.id|tojson }}, role: {{ admin.role|tojson }} };
+</script>
+{% endblock %}

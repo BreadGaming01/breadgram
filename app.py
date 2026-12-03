@@ -26,6 +26,7 @@ import json
 import logging
 import mimetypes
 import os
+import sys
 import re
 import socket
 import threading
@@ -228,6 +229,20 @@ groups_store = JsonStore(DATA_DIR / "groups.json", list)
 contacts_store = JsonStore(DATA_DIR / "contacts.json", lambda: {"contacts": [], "blocks": []})
 statuses_store = JsonStore(DATA_DIR / "statuses.json", list)
 notifications_store = JsonStore(DATA_DIR / "notifications.json", list)
+
+# Social platform stores
+blogs_store = JsonStore(DATA_DIR / "blogs.json", list)
+blog_comments_store = JsonStore(DATA_DIR / "blog_comments.json", list)
+public_posts_store = JsonStore(DATA_DIR / "public_posts.json", list)
+post_comments_store = JsonStore(DATA_DIR / "post_comments.json", list)
+reactions_store = JsonStore(DATA_DIR / "reactions.json", list)
+followers_store = JsonStore(DATA_DIR / "followers.json", lambda: {"edges": []})
+bookmarks_store = JsonStore(DATA_DIR / "bookmarks.json", list)
+polls_store = JsonStore(DATA_DIR / "polls.json", list)
+events_store = JsonStore(DATA_DIR / "events.json", list)
+reports_store = JsonStore(DATA_DIR / "reports.json", list)
+admin_logs_store = JsonStore(DATA_DIR / "admin_logs.json", list)
+platform_announcements_store = JsonStore(DATA_DIR / "platform_announcements.json", list)
 
 # Serialises operations that touch more than one store (send message + bump conversation).
 MULTI_STORE_LOCK = threading.RLock()
@@ -444,6 +459,10 @@ def public_user(user: dict | None, private: bool = False, viewer_id: str | None 
         "last_seen": user.get("last_seen"),
         "in_call": user["id"] in _user_calls,
         "created_at": user.get("created_at"),
+        "role": user.get("role", "user"),
+        "is_platform_admin": user.get("role") in {"admin", "owner"},
+        "followers": len(user.get("followers") or []),
+        "following": len(user.get("following") or []),
         "contact": False,
         "blocked": False,
     }
@@ -606,6 +625,8 @@ def serialize_message(
         "forwarded": bool(msg.get("forwarded_from")),
         "read_count": len(readers),
         "expires_at": msg.get("expires_at"),
+        "announcement": bool(msg.get("announcement")),
+        "poll_id": msg.get("poll_id"),
     }
     reply_id = msg.get("reply_to")
     if reply_id:
@@ -664,12 +685,158 @@ def group_by_conversation(conversation_id: str | None) -> dict | None:
     return None
 
 
+GROUP_PERMISSION_DEFAULTS = {
+    "send_messages": "everyone",
+    "send_attachments": "everyone",
+    "send_media": "everyone",
+    "create_polls": "everyone",
+    "start_calls": "everyone",
+    "mention_everyone": "admins",
+    "add_members": "admins",
+    "edit_info": "admins",
+    "pin_messages": "admins",
+}
+
+GROUP_PERMISSION_CHOICES = {
+    "send_messages": ("everyone", "admins"),
+    "send_attachments": ("everyone", "admins"),
+    "send_media": ("everyone", "admins"),
+    "create_polls": ("everyone", "admins"),
+    "start_calls": ("everyone", "admins"),
+    "mention_everyone": ("everyone", "admins"),
+    "add_members": ("everyone", "admins"),
+    "edit_info": ("admins", "owner"),
+    "pin_messages": ("everyone", "moderators", "admins"),
+}
+
+GROUP_ROLES = ("owner", "admin", "moderator", "member")
+
+
+def group_roles(group: dict) -> dict[str, str]:
+    roles = dict(group.get("roles") or {})
+    owner = group.get("owner_id") or group.get("creator_id")
+    if owner:
+        roles[owner] = "owner"
+    for uid in group.get("admins") or []:
+        if roles.get(uid) != "owner":
+            roles[uid] = "admin"
+    return roles
+
+
+def group_role(group: dict | None, user_id: str) -> str | None:
+    if not group:
+        return None
+    return group_roles(group).get(user_id)
+
+
 def group_admins(group: dict) -> set[str]:
-    return set(group.get("admins") or []) | {group["creator_id"]}
+    return {uid for uid, role in group_roles(group).items() if role in {"owner", "admin"}}
 
 
 def is_group_admin(group: dict | None, user_id: str) -> bool:
-    return bool(group) and user_id in group_admins(group)
+    return group_role(group, user_id) in {"owner", "admin"}
+
+
+def is_group_moderator(group: dict | None, user_id: str) -> bool:
+    return group_role(group, user_id) in {"owner", "admin", "moderator"}
+
+
+def group_permissions(group: dict | None) -> dict:
+    merged = dict(GROUP_PERMISSION_DEFAULTS)
+    merged.update(group.get("permissions") or {})
+    merged["approve_members"] = bool((group or {}).get("require_approval"))
+    return merged
+
+
+def group_can(group: dict | None, user_id: str, action: str) -> bool:
+    """Server-side group permission check. Owner is never restricted."""
+    role = group_role(group, user_id)
+    if role is None:
+        return False
+    if role == "owner":
+        return True
+    value = group_permissions(group).get(action, "admins")
+    if value == "everyone":
+        return True
+    if value == "admins":
+        return role == "admin"
+    if value == "moderators":
+        return role in {"admin", "moderator"}
+    return False
+
+
+def group_muted_until(group: dict | None, user_id: str) -> datetime | None:
+    if not group:
+        return None
+    until = parse_iso((group.get("muted") or {}).get(user_id))
+    if until and until > datetime.now(timezone.utc):
+        return until
+    return None
+
+
+def log_group_activity(group_id: str, actor_id: str, action: str, detail: str = "") -> None:
+    with groups_store.transaction() as groups:
+        for record in groups:
+            if record["id"] != group_id:
+                continue
+            log_rows = record.setdefault("activity", [])
+            log_rows.append(
+                {
+                    "id": new_id("glog"),
+                    "actor_id": actor_id,
+                    "action": action,
+                    "detail": detail[:200],
+                    "created_at": now_iso(),
+                }
+            )
+            record["activity"] = log_rows[-200:]
+            break
+
+
+def migrate_group(group: dict) -> dict:
+    """Add the permission fields to groups created by older versions."""
+    owner = group.get("owner_id") or group.get("creator_id")
+    group["owner_id"] = owner
+    roles = group.get("roles") or {}
+    roles.setdefault(owner, "owner")
+    for uid in group.get("admins") or []:
+        roles.setdefault(uid, "admin")
+    group["roles"] = roles
+    perms = dict(GROUP_PERMISSION_DEFAULTS)
+    perms.update(group.get("permissions") or {})
+    group["permissions"] = perms
+    group.setdefault("slow_mode", 0)
+    group.setdefault("read_only", False)
+    group.setdefault("announcement_mode", False)
+    group.setdefault("require_approval", False)
+    group.setdefault("welcome", "")
+    group.setdefault("rules", "")
+    group.setdefault("muted", {})
+    group.setdefault("join_requests", [])
+    group.setdefault("activity", [])
+    group.setdefault("pinned_ids", [])
+    invite = group.get("invite") or {}
+    if not invite:
+        invite = {"token": group.get("join_token") or uuid.uuid4().hex, "expires_at": None, "revoked": False}
+        group["invite"] = invite
+    group["join_token"] = invite.get("token")
+    return group
+
+
+def migrate_groups() -> None:
+    with groups_store.transaction() as groups:
+        for group in groups:
+            migrate_group(group)
+
+
+def migrate_users() -> None:
+    with users_store.transaction() as users:
+        for user in users:
+            user.setdefault("role", "user")
+            user.setdefault("suspended", False)
+            user.setdefault("suspended_reason", "")
+            user.setdefault("followers", [])
+            user.setdefault("following", [])
 
 
 def group_avatar_url(group: dict | None) -> str | None:
@@ -681,21 +848,61 @@ def group_avatar_url(group: dict | None) -> str | None:
 
 def serialize_group(group: dict, viewer_id: str, by_id: dict[str, dict], conv: dict | None = None) -> dict:
     participants = (conv or find_conversation(group["conversation_id"]) or {}).get("participants", [])
-    admins = group_admins(group)
+    roles = group_roles(group)
+    viewer_role = roles.get(viewer_id)
+    is_admin = viewer_role in {"owner", "admin"}
+    invite = group.get("invite") or {}
+    members = []
+    for pid in participants:
+        member = public_user(by_id.get(pid), viewer_id=viewer_id)
+        if not member:
+            continue
+        member["role"] = roles.get(pid, "member")
+        member["muted_until"] = (group.get("muted") or {}).get(pid)
+        members.append(member)
     return {
         "id": group["id"],
         "conversation_id": group["conversation_id"],
         "name": group["name"],
         "description": group.get("description", ""),
         "avatar_url": group_avatar_url(group),
-        "creator_id": group["creator_id"],
-        "admins": sorted(admins),
+        "creator_id": group.get("owner_id") or group["creator_id"],
+        "owner_id": group.get("owner_id") or group["creator_id"],
+        "admins": sorted(group_admins(group)),
+        "roles": roles,
+        "viewer_role": viewer_role,
+        "permissions": group_permissions(group),
+        "slow_mode": int(group.get("slow_mode") or 0),
+        "read_only": bool(group.get("read_only")),
+        "announcement_mode": bool(group.get("announcement_mode")),
+        "require_approval": bool(group.get("require_approval")),
+        "welcome": group.get("welcome", ""),
+        "rules": group.get("rules", ""),
+        "muted_until": (group.get("muted") or {}).get(viewer_id),
         "created_at": group.get("created_at"),
         "member_count": len(participants),
-        "is_admin": viewer_id in admins,
-        "is_creator": viewer_id == group["creator_id"],
-        "join_token": group.get("join_token") if viewer_id in admins else None,
-        "members": [public_user(by_id.get(pid), viewer_id=viewer_id) for pid in participants if pid in by_id],
+        "is_admin": is_admin,
+        "is_creator": viewer_role == "owner",
+        "can": {
+            action: group_can(group, viewer_id, action)
+            for action in list(GROUP_PERMISSION_DEFAULTS) + ["approve_members"]
+        },
+        "join_token": invite.get("token") if is_admin else None,
+        "invite_expires_at": invite.get("expires_at") if is_admin else None,
+        "join_requests": (
+            [
+                {
+                    "id": req["id"],
+                    "user": public_user(by_id.get(req["user_id"]), viewer_id=viewer_id),
+                    "created_at": req.get("created_at"),
+                }
+                for req in group.get("join_requests") or []
+                if by_id.get(req["user_id"])
+            ]
+            if is_admin
+            else []
+        ),
+        "members": members,
     }
 
 
@@ -792,6 +999,35 @@ def send_message_core(sender_id: str, payload: dict) -> tuple[dict | None, dict 
     if not is_group and others and is_blocked_between(sender_id, others[0]):
         return None, None, "This conversation is unavailable."
 
+    group = group_by_conversation(conversation_id) if is_group else None
+    if group and not payload.get("_system"):
+        role = group_role(group, sender_id)
+        if role is None:
+            return None, None, "You are not a member of this group"
+        muted_until = group_muted_until(group, sender_id)
+        if muted_until:
+            return None, None, "You are muted in this group"
+        if role == "member" and group.get("read_only"):
+            return None, None, "This group is read-only right now"
+        if role == "member" and group.get("announcement_mode"):
+            return None, None, "Only admins can post while announcement mode is on"
+        if not group_can(group, sender_id, "send_messages"):
+            return None, None, "Only admins can send messages in this group"
+        slow = int(group.get("slow_mode") or 0)
+        if slow > 0 and role == "member":
+            last = max(
+                (
+                    parse_iso(m.get("created_at"))
+                    for m in messages_store.read()
+                    if m.get("conversation_id") == conversation_id and m.get("sender_id") == sender_id
+                ),
+                default=None,
+            )
+            if last:
+                elapsed = (datetime.now(timezone.utc) - last).total_seconds()
+                if elapsed < slow:
+                    return None, None, f"Slow mode: wait {int(slow - elapsed) + 1}s before sending again"
+
     msg_type = payload.get("type") or "text"
     if msg_type not in {"text", "image", "video", "audio", "file", "system"}:
         return None, None, "Unsupported message type"
@@ -803,7 +1039,14 @@ def send_message_core(sender_id: str, payload: dict) -> tuple[dict | None, dict 
 
     if msg_type == "text" and not content:
         return None, None, "Message is empty"
+    if group and "@everyone" in content and not group_can(group, sender_id, "mention_everyone"):
+        return None, None, "Only admins can mention everyone"
     if msg_type in {"image", "video", "audio", "file"}:
+        if group:
+            if not group_can(group, sender_id, "send_attachments"):
+                return None, None, "Attachments are limited to admins in this group"
+            if msg_type in {"image", "video"} and not group_can(group, sender_id, "send_media"):
+                return None, None, "Media is limited to admins in this group"
         if not isinstance(attachment, dict):
             return None, None, "Missing attachment"
         attachment = validate_attachment(attachment, msg_type)
@@ -846,7 +1089,9 @@ def send_message_core(sender_id: str, payload: dict) -> tuple[dict | None, dict 
             "reactions": {},
             "read_by": [sender_id],
             "starred_by": [],
-            "pinned": False,
+            "pinned": bool(payload.get("_pinned")),
+            "announcement": bool(payload.get("_announcement")),
+            "poll_id": payload.get("_poll_id"),
             "client_id": client_id,
             "expires_at": expires_at,
         }
@@ -1235,8 +1480,16 @@ def api_register():
         if not avatar_name:
             return fail("Profile pictures must be JPG, PNG, WEBP or GIF under 4 MB.", 422, "invalid_avatar")
 
+    first_account = not all_users()
+    owner_name = (os.environ.get("BREADGRAM_OWNER") or "").strip().lower()
+    role = "owner" if first_account or (owner_name and owner_name == values["username"].lower()) else "user"
     user = {
         "id": new_id("usr"),
+        "role": role,
+        "suspended": False,
+        "suspended_reason": "",
+        "followers": [],
+        "following": [],
         "username": values["username"],
         "display_name": values["display_name"],
         "email": values["email"],
@@ -1272,6 +1525,13 @@ def api_login():
     if not user or not check_password_hash(user["password_hash"], password):
         throttle.register_failure()
         return fail("Incorrect username or password.", 401, "invalid_credentials")
+
+    if user.get("suspended"):
+        return fail(
+            "This account is suspended." + (f" Reason: {user.get('suspended_reason')}" if user.get("suspended_reason") else ""),
+            403,
+            "suspended",
+        )
 
     throttle.reset()
     session.clear()
@@ -2459,8 +2719,8 @@ def api_message_pin(message_id):
     if error:
         return fail(error, 404, "not_found")
     group = group_by_conversation(conv["id"])
-    if group is not None and not is_group_admin(group, g.user_id):
-        return fail("Only group admins can pin messages", 403, "forbidden")
+    if group is not None and not group_can(group, g.user_id, "pin_messages"):
+        return fail("You cannot pin messages in this group", 403, "forbidden")
     with messages_store.transaction() as messages:
         for record in messages:
             if record["id"] == msg["id"]:
@@ -2774,12 +3034,27 @@ def api_create_group():
         "description": description,
         "avatar": None,
         "creator_id": g.user_id,
+        "owner_id": g.user_id,
         "admins": [g.user_id],
+        "roles": {g.user_id: "owner", **{uid: "member" for uid in members[1:]}},
+        "permissions": dict(GROUP_PERMISSION_DEFAULTS),
+        "slow_mode": 0,
+        "read_only": False,
+        "announcement_mode": False,
+        "require_approval": False,
+        "welcome": "",
+        "rules": "",
+        "muted": {},
+        "join_requests": [],
+        "activity": [],
+        "pinned_ids": [],
+        "invite": {"token": uuid.uuid4().hex, "expires_at": None, "revoked": False},
+        "join_token": None,
         "created_at": now,
         "updated_at": now,
-        "join_token": uuid.uuid4().hex,
         "deleted": False,
     }
+    group["join_token"] = group["invite"]["token"]
     with MULTI_STORE_LOCK:
         with groups_store.transaction() as groups:
             groups.append(group)
@@ -2818,8 +3093,11 @@ def api_group_update(group_id):
     if not group:
         return fail("Group not found", 404, "not_found")
     if not is_group_admin(group, g.user_id):
-        return fail("Only admins can edit this group", 403, "forbidden")
+        return fail("Only admins can change group settings", 403, "forbidden")
     data = request.get_json(silent=True) or {}
+    if any(key in data for key in ("name", "description")) and not group_can(group, g.user_id, "edit_info"):
+        return fail("Only admins can edit group information", 403, "forbidden")
+
     changes = {}
     if "name" in data:
         name = clean_text(data.get("name"), 60)
@@ -2828,6 +3106,32 @@ def api_group_update(group_id):
         changes["name"] = name
     if "description" in data:
         changes["description"] = clean_text(data.get("description"), 300)
+    if "rules" in data:
+        changes["rules"] = clean_text(data.get("rules"), 2000)
+    if "welcome" in data:
+        changes["welcome"] = clean_text(data.get("welcome"), 500)
+    if "slow_mode" in data:
+        try:
+            changes["slow_mode"] = max(0, min(3600, int(data.get("slow_mode") or 0)))
+        except (TypeError, ValueError):
+            return fail("Slow mode must be a number of seconds", 422, "invalid_slow_mode")
+    for flag in ("read_only", "announcement_mode", "require_approval"):
+        if flag in data:
+            changes[flag] = bool(data.get(flag))
+    if "permissions" in data:
+        incoming = data.get("permissions") or {}
+        if not isinstance(incoming, dict):
+            return fail("Invalid permissions", 422, "invalid_permissions")
+        perms = dict(group_permissions(group))
+        for key, allowed in GROUP_PERMISSION_CHOICES.items():
+            value = incoming.get(key)
+            if value in allowed:
+                perms[key] = value
+        changes["permissions"] = perms
+
+    if not changes:
+        return fail("Nothing to update", 422, "no_change")
+
     with groups_store.transaction() as groups:
         for record in groups:
             if record["id"] == group_id:
@@ -2839,6 +3143,9 @@ def api_group_update(group_id):
     _broadcast_group(conv, group)
     if "name" in changes:
         post_system_message(conv["id"], g.user_id, f"{me['display_name']} renamed the group to {changes['name']}")
+    if any(key in changes for key in ("permissions", "slow_mode", "read_only", "announcement_mode", "require_approval")):
+        post_system_message(conv["id"], g.user_id, f"{me['display_name']} updated the group settings")
+    log_group_activity(group_id, g.user_id, "settings", ", ".join(sorted(changes)))
     return ok({"group": _group_payload(group_id, g.user_id)})
 
 
@@ -2848,7 +3155,7 @@ def api_group_avatar(group_id):
     group = find_group(group_id)
     if not group:
         return fail("Group not found", 404, "not_found")
-    if not is_group_admin(group, g.user_id):
+    if not group_can(group, g.user_id, "edit_info"):
         return fail("Only admins can change the group photo", 403, "forbidden")
     upload = request.files.get("avatar")
     if not upload:
@@ -2873,7 +3180,7 @@ def api_group_add_members(group_id):
     group = find_group(group_id)
     if not group:
         return fail("Group not found", 404, "not_found")
-    if not is_group_admin(group, g.user_id):
+    if not group_can(group, g.user_id, "add_members"):
         return fail("Only admins can add members", 403, "forbidden")
     conv = find_conversation(group["conversation_id"])
     wanted = [clean_text(u, 64) for u in ((request.get_json(silent=True) or {}).get("user_ids") or [])]
@@ -2895,6 +3202,7 @@ def api_group_add_members(group_id):
         return fail("No members were added", 422, "no_change")
     names = ", ".join((get_user(u) or {}).get("display_name", u) for u in added)
     post_system_message(conv["id"], g.user_id, f"{me['display_name']} added {names}")
+    log_group_activity(group_id, g.user_id, "member_add", names)
     for uid in added:
         notify(uid, "group_member", f"Added to {group['name']}", f"{me['display_name']} added you.", {"group_id": group_id})
         socketio.emit("conversation:new", {"conversation": conversation_summary(
@@ -2947,30 +3255,45 @@ def api_group_remove_member(group_id, member_id):
 @app.route("/api/groups/<group_id>/admins", methods=["POST"])
 @login_required
 def api_group_admin_toggle(group_id):
+    """Promote/demote members. Admins may toggle moderators, only the owner may mint admins."""
     group = find_group(group_id)
     if not group:
         return fail("Group not found", 404, "not_found")
-    if not is_group_admin(group, g.user_id):
-        return fail("Only admins can manage administrators", 403, "forbidden")
+    role = group_role(group, g.user_id)
+    if role not in {"owner", "admin"}:
+        return fail("Only admins can manage members' roles", 403, "forbidden")
     data = request.get_json(silent=True) or {}
     user_id = clean_text(data.get("user_id"), 64)
-    make_admin = bool(data.get("admin", True))
+    wanted = clean_text(data.get("role"), 20)
+    if wanted not in {"admin", "moderator", "member"}:
+        return fail("Unknown role", 422, "invalid_role")
+    if wanted == "admin" and role != "owner":
+        return fail("Only the group owner can appoint administrators", 403, "forbidden")
     conv = find_conversation(group["conversation_id"])
     if not is_participant(conv, user_id):
         return fail("Member not found", 404, "not_found")
-    if user_id == group["creator_id"]:
-        return fail("The creator is always an admin", 422, "forbidden")
+    if user_id == group.get("owner_id") or user_id == group.get("creator_id"):
+        return fail("The group owner keeps their role", 422, "forbidden")
+
     with groups_store.transaction() as groups:
         for record in groups:
-            if record["id"] == group_id:
-                admins = set(record.get("admins") or [])
-                if make_admin:
-                    admins.add(user_id)
-                else:
-                    admins.discard(user_id)
-                record["admins"] = sorted(admins)
-                group = record
-                break
+            if record["id"] != group_id:
+                continue
+            roles = group_roles(record)
+            roles[user_id] = wanted
+            record["roles"] = roles
+            record["admins"] = sorted(uid for uid, r in roles.items() if r in {"owner", "admin"})
+            group = record
+            break
+    actor = get_user(g.user_id) or {}
+    target = get_user(user_id) or {}
+    post_system_message(
+        conv["id"],
+        g.user_id,
+        f"{actor.get('display_name')} made {target.get('display_name')} {wanted if wanted != 'member' else 'a member'}",
+    )
+    log_group_activity(group_id, g.user_id, "role", f"{target.get('username')} -> {wanted}")
+    notify(user_id, "group_member", f"Your role in {group['name']}", f"You are now {wanted}.", {"group_id": group_id})
     _broadcast_group(conv, group)
     return ok({"group": _group_payload(group_id, g.user_id)})
 
@@ -3007,37 +3330,38 @@ def api_group_delete(group_id):
     return ok({"deleted": True})
 
 
-@app.route("/api/groups/<group_id>/invite", methods=["POST"])
-@login_required
-def api_group_invite(group_id):
-    group = find_group(group_id)
-    if not group:
-        return fail("Group not found", 404, "not_found")
-    conv = find_conversation(group["conversation_id"])
-    if not is_participant(conv, g.user_id) or not is_group_admin(group, g.user_id):
-        return fail("Only admins can create invite links", 403, "forbidden")
-    if not group.get("join_token"):
-        with groups_store.transaction() as groups:
-            for record in groups:
-                if record["id"] == group_id:
-                    record["join_token"] = uuid.uuid4().hex
-                    group = record
-                    break
-    return ok({"token": group["join_token"], "url": url_for("join_page", token=group["join_token"], _external=True)})
-
-
 @app.route("/api/groups/join/<token>", methods=["POST"])
 @login_required
 def api_group_join(token):
     me = get_user(g.user_id) or {}
-    group = next((x for x in all_groups() if x.get("join_token") == token), None)
+    group = next((x for x in all_groups() if (x.get("invite") or {}).get("token") == token), None)
     if not group:
         return fail("Invite link is not valid", 404, "not_found")
+    invite = group.get("invite") or {}
+    if invite.get("revoked"):
+        return fail("This invite link was revoked", 410, "revoked")
+    expires = parse_iso(invite.get("expires_at"))
+    if expires and expires < datetime.now(timezone.utc):
+        return fail("This invite link has expired", 410, "expired")
     conv = find_conversation(group["conversation_id"])
     if g.user_id in conv["participants"]:
         return ok({"already_member": True, "conversation_id": conv["id"]})
     if len(conv["participants"]) >= GROUP_MAX_MEMBERS:
         return fail("This group is full", 422, "full")
+    if group.get("require_approval"):
+        with groups_store.transaction() as groups:
+            for record in groups:
+                if record["id"] != group["id"]:
+                    continue
+                requests = record.setdefault("join_requests", [])
+                if not any(r["user_id"] == g.user_id for r in requests):
+                    requests.append({"id": new_id("join"), "user_id": g.user_id, "created_at": now_iso()})
+                group = record
+                break
+        for admin_id in group_admins(group):
+            notify(admin_id, "group_member", f"Join request for {group['name']}", f"{me.get('display_name')} wants to join.", {"group_id": group["id"]})
+        return ok({"pending": True, "group_id": group["id"]})
+
     with conversations_store.transaction() as conversations:
         for record in conversations:
             if record["id"] == conv["id"]:
@@ -3045,9 +3369,282 @@ def api_group_join(token):
                 record.setdefault("unread", {})[g.user_id] = 0
                 conv = record
                 break
+    with groups_store.transaction() as groups:
+        for record in groups:
+            if record["id"] == group["id"]:
+                roles = group_roles(record)
+                roles.setdefault(g.user_id, "member")
+                record["roles"] = roles
+                group = record
+                break
     post_system_message(conv["id"], g.user_id, f"{me['display_name']} joined the group")
+    log_group_activity(group["id"], g.user_id, "join")
     _broadcast_group(conv, group)
     return ok({"conversation_id": conv["id"], "group": _group_payload(group["id"], g.user_id)})
+
+
+# --------------------------------------------------------------------------------------
+# Group administration: invites, join requests, mutes, activity, announcements
+# --------------------------------------------------------------------------------------
+
+
+def _invite_payload(group: dict) -> dict:
+    invite = group.get("invite") or {}
+    return {
+        "token": invite.get("token"),
+        "url": (
+            url_for("join_page", token=invite.get("token"), _external=True)
+            if invite.get("token") and not invite.get("revoked")
+            else None
+        ),
+        "expires_at": invite.get("expires_at"),
+        "revoked": bool(invite.get("revoked")),
+    }
+
+
+@app.route("/api/groups/<group_id>/invite", methods=["POST", "DELETE"])
+@login_required
+def api_group_invite(group_id):
+    group = find_group(group_id)
+    if not group:
+        return fail("Group not found", 404, "not_found")
+    if not is_group_admin(group, g.user_id):
+        return fail("Only admins can manage the invite link", 403, "forbidden")
+    data = request.get_json(silent=True) or {}
+    with groups_store.transaction() as groups:
+        for record in groups:
+            if record["id"] != group_id:
+                continue
+            invite = dict(record.get("invite") or {})
+            if request.method == "DELETE":
+                invite["revoked"] = True
+                detail = "invite revoked"
+            else:
+                hours = 0
+                try:
+                    hours = max(0, min(24 * 90, int(data.get("expires_in_hours") or 0)))
+                except (TypeError, ValueError):
+                    hours = 0
+                invite = {
+                    "token": uuid.uuid4().hex,
+                    "expires_at": (
+                        (datetime.now(timezone.utc) + timedelta(hours=hours)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+                        if hours
+                        else None
+                    ),
+                    "revoked": False,
+                }
+                detail = f"invite created (expires in {hours}h)" if hours else "invite created (no expiry)"
+            record["invite"] = invite
+            record["join_token"] = invite.get("token")
+            group = record
+            break
+    log_group_activity(group_id, g.user_id, "invite", detail)
+    _broadcast_group(find_conversation(group["conversation_id"]), group)
+    payload = _invite_payload(group)
+    return ok({"invite": payload, "token": payload["token"], "url": payload["url"]})
+
+
+@app.route("/api/groups/<group_id>/requests")
+@login_required
+def api_group_requests(group_id):
+    payload = _group_payload(group_id, g.user_id)
+    if not payload:
+        return fail("Group not found", 404, "not_found")
+    if not payload["is_admin"]:
+        return fail("Only admins can review join requests", 403, "forbidden")
+    return ok({"requests": payload["join_requests"]})
+
+
+@app.route("/api/groups/<group_id>/requests/<request_id>", methods=["POST"])
+@login_required
+def api_group_request_decide(group_id, request_id):
+    group = find_group(group_id)
+    if not group:
+        return fail("Group not found", 404, "not_found")
+    if not is_group_admin(group, g.user_id):
+        return fail("Only admins can review join requests", 403, "forbidden")
+    action = clean_text((request.get_json(silent=True) or {}).get("action"), 16) or "approve"
+    conv = find_conversation(group["conversation_id"])
+    request_row = next((r for r in group.get("join_requests") or [] if r["id"] == request_id), None)
+    if not request_row:
+        return fail("Request not found", 404, "not_found")
+    user_id = request_row["user_id"]
+    with groups_store.transaction() as groups:
+        for record in groups:
+            if record["id"] != group_id:
+                continue
+            record["join_requests"] = [r for r in record.get("join_requests") or [] if r["id"] != request_id]
+            if action == "approve":
+                roles = group_roles(record)
+                roles.setdefault(user_id, "member")
+                record["roles"] = roles
+            group = record
+            break
+    if action != "approve":
+        notify(user_id, "group_member", f"Request declined for {group['name']}", "An admin declined your request.", {"group_id": group_id})
+        log_group_activity(group_id, g.user_id, "request_declined", user_id)
+        return ok({"approved": False})
+
+    if len(conv["participants"]) >= GROUP_MAX_MEMBERS:
+        return fail("This group is full", 422, "full")
+    with conversations_store.transaction() as conversations:
+        for record in conversations:
+            if record["id"] == conv["id"]:
+                if user_id not in record["participants"]:
+                    record["participants"].append(user_id)
+                record.setdefault("unread", {})[user_id] = 0
+                conv = record
+                break
+    actor = get_user(g.user_id) or {}
+    member = get_user(user_id) or {}
+    post_system_message(conv["id"], g.user_id, f"{actor.get('display_name')} approved {member.get('display_name')}")
+    log_group_activity(group_id, g.user_id, "request_approved", member.get("username", user_id))
+    notify(user_id, "group_member", f"Added to {group['name']}", "Your join request was approved.", {"group_id": group_id})
+    socketio.emit("conversation:new", {"conversation": conversation_summary(
+        conv, user_id, users_by_id(), group_messages_by_conversation(),
+    )}, room=f"user:{user_id}")
+    _broadcast_group(conv, group)
+    return ok({"approved": True})
+
+
+@app.route("/api/groups/<group_id>/members/<member_id>/mute", methods=["POST"])
+@login_required
+def api_group_mute(group_id, member_id):
+    group = find_group(group_id)
+    if not group:
+        return fail("Group not found", 404, "not_found")
+    actor_role = group_role(group, g.user_id)
+    if actor_role not in {"owner", "admin", "moderator"}:
+        return fail("Only moderators can mute members", 403, "forbidden")
+    target_role = group_role(group, member_id)
+    if target_role in {"owner", "admin"} or (target_role == "moderator" and actor_role != "owner"):
+        return fail("You cannot mute this member", 403, "forbidden")
+    if member_id == g.user_id:
+        return fail("You cannot mute yourself", 422, "invalid")
+    data = request.get_json(silent=True) or {}
+    try:
+        minutes = max(0, min(60 * 24 * 7, int(data.get("minutes") or 0)))
+    except (TypeError, ValueError):
+        minutes = 0
+    with groups_store.transaction() as groups:
+        for record in groups:
+            if record["id"] != group_id:
+                continue
+            muted = dict(record.get("muted") or {})
+            if minutes:
+                muted[member_id] = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            else:
+                muted.pop(member_id, None)
+            record["muted"] = muted
+            group = record
+            break
+    conv = find_conversation(group["conversation_id"])
+    target = get_user(member_id) or {}
+    actor = get_user(g.user_id) or {}
+    post_system_message(
+        conv["id"],
+        g.user_id,
+        f"{actor.get('display_name')} {'muted' if minutes else 'unmuted'} {target.get('display_name')}",
+    )
+    log_group_activity(group_id, g.user_id, "mute" if minutes else "unmute", f"{target.get('username')} {minutes}m")
+    _broadcast_group(conv, group)
+    return ok({"group": _group_payload(group_id, g.user_id)})
+
+
+@app.route("/api/groups/<group_id>/activity")
+@login_required
+def api_group_activity(group_id):
+    group = find_group(group_id)
+    if not group:
+        return fail("Group not found", 404, "not_found")
+    if not is_group_admin(group, g.user_id):
+        return fail("Only admins can read the activity log", 403, "forbidden")
+    by_id = users_by_id()
+    rows = []
+    for row in reversed(group.get("activity") or []):
+        actor = by_id.get(row.get("actor_id")) or {}
+        rows.append(
+            {
+                "id": row["id"],
+                "action": row.get("action"),
+                "detail": row.get("detail", ""),
+                "created_at": row.get("created_at"),
+                "actor": {"id": actor.get("id"), "display_name": actor.get("display_name") or actor.get("username") or "Unknown"},
+            }
+        )
+    return ok({"activity": rows[:100]})
+
+
+@app.route("/api/groups/<group_id>/announcements", methods=["POST"])
+@login_required
+def api_group_announcement(group_id):
+    group = find_group(group_id)
+    if not group:
+        return fail("Group not found", 404, "not_found")
+    if not is_group_admin(group, g.user_id):
+        return fail("Only admins can post announcements", 403, "forbidden")
+    data = request.get_json(silent=True) or {}
+    content = clean_text(data.get("content"), MAX_MESSAGE_CHARS)
+    attachment = data.get("attachment")
+    msg_type = "text"
+    if attachment:
+        attachment = validate_attachment(attachment, data.get("type") or "file")
+        if not attachment:
+            return fail("Invalid attachment", 422, "invalid_attachment")
+        msg_type = data.get("type") if data.get("type") in {"image", "video", "audio", "file"} else "file"
+    if not content and not attachment:
+        return fail("Write something first", 422, "empty")
+    message, conv, error = send_message_core(
+        g.user_id,
+        {
+            "conversation_id": group["conversation_id"],
+            "type": msg_type,
+            "content": content,
+            "attachment": attachment,
+            "_announcement": True,
+            "_pinned": bool(data.get("pinned", True)),
+        },
+    )
+    if error or not message:
+        return fail(error or "Could not publish the announcement", 422, "send_failed")
+    broadcast_message(message, conv)
+    log_group_activity(group_id, g.user_id, "announcement", content[:80])
+    return ok({"message": serialize_message(message, g.user_id, users_by_id())}, 201)
+
+
+@app.route("/api/groups/<group_id>/transfer", methods=["POST"])
+@login_required
+def api_group_transfer(group_id):
+    group = find_group(group_id)
+    if not group:
+        return fail("Group not found", 404, "not_found")
+    if group_role(group, g.user_id) != "owner":
+        return fail("Only the group owner can transfer ownership", 403, "forbidden")
+    target_id = clean_text((request.get_json(silent=True) or {}).get("user_id"), 64)
+    conv = find_conversation(group["conversation_id"])
+    if target_id not in conv["participants"] or not get_user(target_id):
+        return fail("Choose a member of this group", 422, "invalid_member")
+    with groups_store.transaction() as groups:
+        for record in groups:
+            if record["id"] != group_id:
+                continue
+            roles = group_roles(record)
+            roles[g.user_id] = "admin"
+            roles[target_id] = "owner"
+            record["roles"] = roles
+            record["owner_id"] = target_id
+            record["creator_id"] = target_id
+            record["admins"] = sorted(uid for uid, r in roles.items() if r in {"owner", "admin"})
+            group = record
+            break
+    actor = get_user(g.user_id) or {}
+    target = get_user(target_id) or {}
+    post_system_message(conv["id"], g.user_id, f"{actor.get('display_name')} handed ownership to {target.get('display_name')}")
+    log_group_activity(group_id, g.user_id, "transfer", target.get("username", target_id))
+    notify(target_id, "group_member", f"You now own {group['name']}", "Group ownership was transferred to you.", {"group_id": group_id})
+    _broadcast_group(conv, group)
+    return ok({"group": _group_payload(group_id, g.user_id)})
 
 
 # --------------------------------------------------------------------------------------
@@ -3442,6 +4039,10 @@ def on_groupcall_start(data):
     if not user_id or not is_participant(conv, user_id) or conv.get("type") != "group":
         emit("groupcall:error", {"reason": "invalid"})
         return
+    group = group_by_conversation(conv["id"])
+    if group and not group_can(group, user_id, "start_calls"):
+        emit("groupcall:error", {"reason": "Only admins can start calls in this group"})
+        return
     kind = "video" if data.get("kind") == "video" else "audio"
     with _group_calls_lock:
         if user_id in _user_group_call:
@@ -3653,6 +4254,27 @@ def server_error(_error):  # pragma: no cover - defensive
 def health():
     return ok({"status": "up", "users": len(all_users()), "time": now_iso()})
 
+
+# Social platform (blogs, universe, creator profiles, polls, events, moderation).
+import breadgram_social as social_module  # noqa: E402  (imported late: it needs the helpers above)
+
+social_module.register_social(sys.modules[__name__])
+
+
+@socketio.on("social:watch")
+def on_social_watch(data):
+    """Join the room for a blog/post so new comments can stream in."""
+    if not _sid_user.get(request.sid):
+        return
+    target = clean_text((data or {}).get("target_type"), 12)
+    target_id = clean_text((data or {}).get("target_id"), 64)
+    if target in {"blog", "post"} and target_id:
+        join_room(f"{target}:{target_id}")
+
+
+# Bring older JSON documents up to the current schema without losing data.
+migrate_users()
+migrate_groups()
 
 # WSGI entry point (gunicorn, uWSGI, PythonAnywhere, mod_wsgi ...).
 application = app
