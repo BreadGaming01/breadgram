@@ -139,11 +139,13 @@
   async function toggleFollow(button) {
     try {
       var data = await api('/api/follow/' + encodeURIComponent(button.dataset.follow), { method: 'POST' });
+      var requested = !!data.requested;
       button.dataset.following = data.following ? '1' : '0';
-      button.textContent = data.following ? 'Following' : 'Follow';
-      button.classList.toggle('btn--primary', !data.following);
-      button.classList.toggle('btn--ghost', data.following);
-      toast(data.following ? 'Following' : 'Unfollowed');
+      button.dataset.requested = requested ? '1' : '0';
+      button.textContent = data.following ? 'Following' : requested ? 'Requested' : 'Follow';
+      button.classList.toggle('btn--primary', !data.following && !requested);
+      button.classList.toggle('btn--ghost', data.following || requested);
+      toast(data.following ? 'Following' : requested ? 'Follow request sent' : 'Unfollowed');
     } catch (error) { toast(error.message); }
   }
 

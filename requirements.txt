@@ -6,4 +6,9 @@ Flask-SocketIO==5.3.6
 python-socketio==5.11.3
 python-engineio==4.9.1
 simple-websocket==1.0.0   # enables native WebSocket transport (falls back to long-polling)
-requests==2.32.3          # optional link previews
+requests==2.32.3          # link previews, push delivery
+
+# Web Push notifications (messages, calls and social activity while the tab is closed)
+pywebpush==2.5.0
+py-vapid==1.9.6
+cryptography==51.0.0      # VAPID key generation and P-256 push encryption

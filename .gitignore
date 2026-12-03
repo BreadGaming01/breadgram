@@ -7,6 +7,9 @@ server.log
 data/*.json
 data/*.lock
 data/.secret_key
+# VAPID key pair — generated on first start, never committed
+data/vapid_private.pem
+data/vapid_public.txt
 
 # User uploads
 uploads/files/*

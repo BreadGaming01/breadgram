@@ -403,44 +403,9 @@ def follow_state(follower_id: str, followee_id: str) -> bool:
 
 
 def toggle_follow(follower_id: str, followee_id: str) -> bool:
-    with core.followers_store.transaction() as data:
-        edges = data.setdefault("edges", [])
-        for index, edge in enumerate(edges):
-            if edge["follower_id"] == follower_id and edge["followee_id"] == followee_id:
-                del edges[index]
-                following = False
-                break
-        else:
-            edges.append(
-                {
-                    "follower_id": follower_id,
-                    "followee_id": followee_id,
-                    "created_at": core.now_iso(),
-                }
-            )
-            following = True
-    with core.users_store.transaction() as users:
-        for user in users:
-            if user["id"] == follower_id:
-                following_list = [u for u in user.get("following") or [] if u != followee_id]
-                if following:
-                    following_list.append(followee_id)
-                user["following"] = following_list
-            elif user["id"] == followee_id:
-                follower_list = [u for u in user.get("followers") or [] if u != follower_id]
-                if following:
-                    follower_list.append(follower_id)
-                user["followers"] = follower_list
-    if following:
-        actor = core.get_user(follower_id) or {}
-        core.notify(
-            followee_id,
-            "system",
-            f"{actor.get('display_name')} started following you",
-            "Open your profile to see your followers.",
-            {"kind": "follow", "user_id": follower_id},
-        )
-    return following
+    """Kept for callers that only need a boolean; delegates to the core graph."""
+    result = core.follow_user(follower_id, followee_id)
+    return bool(result["following"])
 
 
 def toggle_reaction(target_type: str, target_id: str, user_id: str, emoji: str) -> dict:
@@ -1046,8 +1011,12 @@ def api_follow(user_id):
     target = core.get_user(user_id)
     if not target or target.get("suspended"):
         return api_fail("User not found", 404, "not_found")
-    following = toggle_follow(g.user_id, user_id)
-    return api_ok({"following": following, "followers": len((core.get_user(user_id) or {}).get("followers") or [])})
+    result = core.follow_user(g.user_id, user_id)
+    return api_ok({
+        "following": result["following"],
+        "requested": result["requested"],
+        "followers": len((core.get_user(user_id) or {}).get("followers") or []),
+    })
 
 
 @social.route("/api/bookmarks", methods=["GET", "POST"])
@@ -1846,6 +1815,27 @@ def creator_page(username):
     posts.sort(key=lambda p: p.get("published_at") or "", reverse=True)
     likes = sum(len(b.get("likes") or []) for b in core.blogs_store.read() if b.get("author_id") == user["id"])
     likes += sum(len(p.get("likes") or []) for p in core.public_posts_store.read() if p.get("author_id") == user["id"])
+    is_self = user["id"] == viewer
+    following = follow_state(viewer, user["id"]) if not is_self else False
+    is_private = (user.get("privacy") or {}).get("account") == "private"
+    locked = is_private and not is_self and not following
+    pending_request = any(
+        r["from_id"] == viewer and r["to_id"] == user["id"] and r.get("status") == "pending"
+        for r in core.follow_requests_store.read()
+    ) if viewer else False
+    by_id = {u["id"]: u for u in core.all_users()}
+    followers = [
+        core.public_user(by_id.get(uid), viewer_id=viewer)
+        for uid in (user.get("followers") or [])
+        if by_id.get(uid)
+    ]
+    following_list = [
+        core.public_user(by_id.get(uid), viewer_id=viewer)
+        for uid in (user.get("following") or [])
+        if by_id.get(uid)
+    ]
+    if locked:
+        blogs, posts, likes = [], [], 0
     return render_template(
         "creator.html",
         **social_context(
@@ -1854,8 +1844,13 @@ def creator_page(username):
             blogs=blogs,
             posts=posts,
             likes_received=likes,
-            following=follow_state(viewer, user["id"]) if user["id"] != viewer else False,
-            is_self=user["id"] == viewer,
+            following=following,
+            requested=pending_request,
+            is_private=is_private,
+            locked=locked,
+            followers_list=followers,
+            following_list=following_list,
+            is_self=is_self,
         ),
     )
 

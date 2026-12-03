@@ -54,6 +54,9 @@ from flask_socketio import SocketIO, emit, join_room
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from werkzeug.security import check_password_hash, generate_password_hash
 
+from jsonstore import JsonStore
+import push_service
+
 try:  # POSIX only; Windows dev machines simply fall back to the thread lock.
     import fcntl
 except ImportError:  # pragma: no cover
@@ -82,6 +85,7 @@ ONLINE_WINDOW_SECONDS = 45          # heartbeat freshness that still counts as "
 TOKEN_MAX_AGE = 60 * 60 * 24 * 30   # API / socket tokens live 30 days
 PAGE_SIZE = 40
 STATUS_TTL_SECONDS = 24 * 60 * 60
+CALL_RING_SECONDS = 45
 GROUP_MAX_MEMBERS = 64
 REACTIONS = ("👍", "❤️", "😂", "😮", "😢", "🙏")
 PRIVACY_LEVELS = {"everyone", "contacts", "nobody"}
@@ -139,9 +143,12 @@ app.config.update(
 # permissive CORS policy here cannot be abused cross-site. Set ALLOWED_ORIGINS to a
 # comma separated list if you prefer to lock it down to your own domains.
 _origins = os.environ.get("ALLOWED_ORIGINS", "*").strip()
+# "threading" needs no extra dependency and supports WebSocket upgrades through
+# simple-websocket. Hosts that run an eventlet/gevent worker (for example
+# PythonAnywhere's beta Socket.IO hosting) set SOCKETIO_ASYNC_MODE=eventlet.
 socketio = SocketIO(
     app,
-    async_mode="threading",
+    async_mode=os.environ.get("SOCKETIO_ASYNC_MODE", "threading").strip() or "threading",
     cors_allowed_origins="*" if _origins == "*" else [o.strip() for o in _origins.split(",") if o.strip()],
     ping_timeout=40,
     ping_interval=25,
@@ -152,86 +159,6 @@ serializer = URLSafeTimedSerializer(app.config["SECRET_KEY"], salt="breadgram-au
 # --------------------------------------------------------------------------------------
 # JSON storage
 # --------------------------------------------------------------------------------------
-
-
-class JsonStore:
-    """A small JSON document store with atomic writes and cross-process locking.
-
-    Every read-modify-write happens inside `transaction()`, which holds both a thread
-    lock and an advisory file lock, so concurrent requests (and, on hosts that use
-    several worker processes, concurrent workers) cannot clobber each other.
-    """
-
-    def __init__(self, path: Path, default_factory):
-        self.path = Path(path)
-        self.lock_path = self.path.with_name(self.path.name + ".lock")
-        self._default_factory = default_factory
-        self._lock = threading.RLock()
-        self._local = threading.local()
-        if not self.path.exists():
-            self._atomic_write(default_factory())
-
-    def _atomic_write(self, data) -> None:
-        tmp = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.tmp")
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=2)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, self.path)
-
-    def _read_unlocked(self):
-        try:
-            with open(self.path, "r", encoding="utf-8") as fh:
-                return json.load(fh)
-        except FileNotFoundError:
-            return self._default_factory()
-        except (json.JSONDecodeError, UnicodeDecodeError, OSError) as exc:
-            # Never destroy the damaged file: move it aside for inspection.
-            backup = self.path.with_name(f"{self.path.name}.corrupt-{int(time.time())}")
-            log.error("Corrupt JSON in %s (%s); moved to %s", self.path, exc, backup)
-            with contextlib.suppress(OSError):
-                os.replace(self.path, backup)
-            data = self._default_factory()
-            self._atomic_write(data)
-            return data
-
-    @contextlib.contextmanager
-    def _guard(self, exclusive: bool):
-        # flock() locks belong to the open file description, so a nested open()+flock()
-        # in the same process would block forever. Track nesting per thread and reuse
-        # the lock that is already held.
-        depth = getattr(self._local, "depth", 0)
-        if depth:
-            self._local.depth = depth + 1
-            try:
-                yield
-            finally:
-                self._local.depth -= 1
-            return
-        with self._lock:
-            handle = open(self.lock_path, "a+")
-            try:
-                if fcntl is not None:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-                self._local.depth = 1
-                yield
-            finally:
-                self._local.depth = 0
-                if fcntl is not None:
-                    with contextlib.suppress(OSError):
-                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-                handle.close()
-
-    def read(self):
-        with self._guard(False):
-            return self._read_unlocked()
-
-    @contextlib.contextmanager
-    def transaction(self):
-        with self._guard(True):
-            data = self._read_unlocked()
-            yield data
-            self._atomic_write(data)
 
 
 users_store = JsonStore(DATA_DIR / "users.json", list)
@@ -372,6 +299,7 @@ DEFAULT_PRIVACY = {
     "avatar": "everyone",
     "bio": "everyone",
     "status": "contacts",
+    "account": "public",
     "read_receipts": True,
 }
 
@@ -390,6 +318,140 @@ def _contact_rows() -> dict:
 def contact_ids(user_id: str) -> set[str]:
     rows = _contact_rows()
     return {r["user_id"] for r in rows.get("contacts", []) if r["owner_id"] == user_id}
+
+
+# --------------------------------------------------------------------------------------
+# Social graph: follow, requests, close friends
+# --------------------------------------------------------------------------------------
+
+follow_requests_store = JsonStore(DATA_DIR / "follow_requests.json", list)
+
+
+def account_is_private(user: dict | None) -> bool:
+    return bool(user) and (user.get("privacy") or {}).get("account") == "private"
+
+
+def is_following(follower_id: str | None, followee_id: str | None) -> bool:
+    if not follower_id or not followee_id:
+        return False
+    user = get_user(follower_id) or {}
+    return followee_id in (user.get("following") or [])
+
+
+def close_friend_ids(user_id: str) -> set[str]:
+    settings = settings_store.read() or {}
+    lists = settings.get("close_friends") or {}
+    return set(lists.get(user_id) or [])
+
+
+def set_close_friends(user_id: str, member_ids: list[str]) -> list[str]:
+    valid = {u["id"] for u in all_users()}
+    cleaned = [uid for uid in dict.fromkeys(member_ids) if uid in valid and uid != user_id]
+    with settings_store.transaction() as settings:
+        lists = settings.setdefault("close_friends", {})
+        lists[user_id] = cleaned
+    return cleaned
+
+
+def apply_follow_edge(follower_id: str, followee_id: str, add: bool) -> None:
+    with followers_store.transaction() as data:
+        edges = data.setdefault("edges", [])
+        edges[:] = [
+            e for e in edges
+            if not (e["follower_id"] == follower_id and e["followee_id"] == followee_id)
+        ]
+        if add:
+            edges.append({"follower_id": follower_id, "followee_id": followee_id, "created_at": now_iso()})
+    with users_store.transaction() as users:
+        for user in users:
+            if user["id"] == follower_id:
+                following = [u for u in user.get("following") or [] if u != followee_id]
+                if add:
+                    following.append(followee_id)
+                user["following"] = following
+            elif user["id"] == followee_id:
+                followers = [u for u in user.get("followers") or [] if u != follower_id]
+                if add:
+                    followers.append(follower_id)
+                user["followers"] = followers
+
+
+def find_follow_request(request_id: str) -> dict | None:
+    return next((r for r in follow_requests_store.read() if r["id"] == request_id), None)
+
+
+def pending_follow_request(from_id: str, to_id: str) -> dict | None:
+    return next(
+        (
+            r
+            for r in follow_requests_store.read()
+            if r["from_id"] == from_id and r["to_id"] == to_id and r.get("status") == "pending"
+        ),
+        None,
+    )
+
+
+def follow_user(follower_id: str, followee_id: str) -> dict:
+    """Follow, unfollow, or file a request for a private account."""
+    if is_following(follower_id, followee_id):
+        apply_follow_edge(follower_id, followee_id, False)
+        return {"following": False, "requested": False}
+    target = get_user(followee_id) or {}
+    if account_is_private(target):
+        existing = pending_follow_request(follower_id, followee_id)
+        if existing:
+            return {"following": False, "requested": True}
+        with follow_requests_store.transaction() as rows:
+            rows.append({
+                "id": new_id("freq"),
+                "from_id": follower_id,
+                "to_id": followee_id,
+                "status": "pending",
+                "created_at": now_iso(),
+            })
+        actor = get_user(follower_id) or {}
+        notify(
+            followee_id,
+            "follow",
+            f"{actor.get('display_name') or 'Someone'} asked to follow you",
+            "Approve or decline the request on your profile.",
+            {"kind": "follow_request", "user_id": follower_id},
+        )
+        return {"following": False, "requested": True}
+    apply_follow_edge(follower_id, followee_id, True)
+    actor = get_user(follower_id) or {}
+    notify(
+        followee_id,
+        "follow",
+        f"{actor.get('display_name') or 'Someone'} started following you",
+        "Open their profile to follow back.",
+        {"kind": "follow", "user_id": follower_id},
+    )
+    return {"following": True, "requested": False}
+
+
+def respond_follow_request(request_id: str, owner_id: str, accept: bool) -> dict | None:
+    request = find_follow_request(request_id)
+    if not request or request["to_id"] != owner_id or request.get("status") != "pending":
+        return None
+    with follow_requests_store.transaction() as rows:
+        for row in rows:
+            if row["id"] == request_id:
+                row["status"] = "accepted" if accept else "rejected"
+                row["responded_at"] = now_iso()
+                request = row
+                break
+    if accept:
+        apply_follow_edge(request["from_id"], owner_id, True)
+        owner = get_user(owner_id) or {}
+        notify(
+            request["from_id"],
+            "follow",
+            f"{owner.get('display_name') or 'Someone'} accepted your follow request",
+            "You can now see their posts and statuses.",
+            {"kind": "follow_accepted", "user_id": owner_id},
+        )
+    return request
 
 
 def blocked_ids(user_id: str) -> set[str]:
@@ -1163,6 +1225,43 @@ def validate_attachment(attachment: dict, msg_type: str) -> dict | None:
     return meta
 
 
+def message_preview(message: dict) -> str:
+    """Short text for notifications: the body, or a label for attachments."""
+    kind = message.get("type", "text")
+    content = (message.get("content") or "").strip()
+    if kind == "text" and content:
+        return content[:140]
+    labels = {"image": "Photo", "video": "Video", "audio": "Voice message", "file": "File"}
+    label = labels.get(kind, "Attachment")
+    attachment = message.get("attachment") or {}
+    name = attachment.get("original_name") or ""
+    return f"{label}: {name}"[:140] if name else label
+
+
+def notify_new_message(message: dict, conv: dict, group: dict | None) -> None:
+    """In-app + push notification for everyone except the sender."""
+    if message.get("type") == "system":
+        return
+    sender = get_user(message["sender_id"]) or {}
+    sender_name = sender.get("display_name") or sender.get("username") or "Someone"
+    preview = message_preview(message)
+    if group:
+        title = group.get("name") or "Group"
+        body = f"{sender_name}: {preview}"
+        kind = "group_message"
+    else:
+        title = sender_name
+        body = preview
+        kind = "message"
+    data = {"conversation_id": conv["id"], "message_id": message["id"]}
+    if group:
+        data["group_id"] = group["id"]
+    for participant in conv["participants"]:
+        if participant == message["sender_id"]:
+            continue
+        notify(participant, kind, title, body, data)
+
+
 def broadcast_message(message: dict, conv: dict) -> None:
     by_id = users_by_id()
     grouped = group_messages_by_conversation()
@@ -1177,6 +1276,7 @@ def broadcast_message(message: dict, conv: dict) -> None:
             },
             room=f"user:{participant}",
         )
+    notify_new_message(message, conv, group)
 
 
 def mark_delivered(message_ids: list[str], viewer_id: str) -> list[dict]:
@@ -2269,6 +2369,28 @@ def on_connect(auth=None):
             "online_users": [uid for uid in by_id if is_online(uid, by_id[uid])],
         },
     )
+    # A call may have been placed while this user had no tab open. Tell the
+    # freshly connected client about it so the ring screen can appear.
+    with _calls_lock:
+        pending_id = _user_calls.get(user_id)
+        pending = _active_calls.get(pending_id) if pending_id else None
+        if pending and pending["callee_id"] == user_id:
+            expires = parse_iso(pending.get("ring_expires_at"))
+            if expires and expires <= datetime.now(timezone.utc):
+                _active_calls.pop(pending["id"], None)
+                _user_calls.pop(pending["caller_id"], None)
+                _user_calls.pop(pending["callee_id"], None)
+                pending = None
+    if pending:
+        emit(
+            "call:incoming",
+            {
+                "call_id": pending["id"],
+                "from_user": public_user(get_user(pending["caller_id"])),
+                "kind": pending["kind"],
+                "conversation_id": pending["conversation_id"],
+            },
+        )
     if first:
         broadcast_presence(user_id)
 
@@ -2481,29 +2603,53 @@ def on_call_invite(data):
             "kind": kind,
             "state": "ringing",
             "started_at": now_iso(),
+            "ring_expires_at": (
+                datetime.now(timezone.utc) + timedelta(seconds=CALL_RING_SECONDS)
+            ).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         }
         _user_calls[user_id] = call_id
         _user_calls[peer_id] = call_id
 
-    if not _connections.get(peer_id):
-        with _calls_lock:
-            _user_calls.pop(user_id, None)
-            _user_calls.pop(peer_id, None)
-            _active_calls.pop(call_id, None)
-        emit("call:unavailable", {"reason": "offline"})
-        return
-
-    socketio.emit(
-        "call:incoming",
-        {
+    caller = public_user(get_user(user_id)) or {}
+    callee_online = bool(_connections.get(peer_id))
+    if callee_online:
+        socketio.emit(
+            "call:incoming",
+            {
+                "call_id": call_id,
+                "from_user": caller,
+                "kind": kind,
+                "conversation_id": conv["id"],
+                "ring_expires_at": _active_calls[call_id]["ring_expires_at"],
+                "ring_seconds": CALL_RING_SECONDS,
+            },
+            room=f"user:{peer_id}",
+        )
+    else:
+        # Nobody has a tab open: ring the device through Web Push instead of
+        # failing the call, so the callee can still answer from the notification.
+        ring_payload = {
+            "title": f"{caller.get('display_name') or 'Someone'} is calling you",
+            "body": "Incoming video call" if kind == "video" else "Incoming voice call",
+            "url": f"/chat?call={call_id}&c={conv['id']}",
+            "icon": "/static/images/breadgram-icon.png",
+            "badge": "/static/images/breadgram-badge.png",
+            "tag": f"call-{call_id}",
+            "kind": "call",
             "call_id": call_id,
-            "from_user": public_user(get_user(user_id)),
-            "kind": kind,
             "conversation_id": conv["id"],
-        },
-        room=f"user:{peer_id}",
-    )
-    emit("call:ringing", {"call_id": call_id})
+            "requireInteraction": True,
+            "renotify": True,
+            "silent": False,
+            "vibrate": [200, 100, 200, 100, 200],
+            "actions": [{"action": "open", "title": "Open BreadGram"}],
+            "timestamp": int(time.time() * 1000),
+        }
+        try:
+            push_service.notify_async([peer_id], ring_payload, "call")
+        except Exception:
+            log.exception("incoming call push failed for %s", peer_id)
+    emit("call:ringing", {"call_id": call_id, "ring_expires_at": _active_calls[call_id]["ring_expires_at"]})
     broadcast_presence(user_id)
     broadcast_presence(peer_id)
 
@@ -2554,7 +2700,8 @@ def on_call_end(data):
         {"call_id": call_id, "reason": "ended", "by": user_id},
         room=f"user:{_call_peer(call, user_id)}",
     )
-    if duration or call["state"] in {"connecting", "active"}:
+    answered = bool(duration) or call["state"] in {"connecting", "active"}
+    if answered:
         with calls_store.transaction() as calls:
             calls.append(
                 {
@@ -2567,6 +2714,15 @@ def on_call_end(data):
                     "started_at": call["started_at"],
                 }
             )
+    if not answered and user_id == call["caller_id"]:
+        caller = get_user(call["caller_id"]) or {}
+        notify(
+            call["callee_id"],
+            "missed_call",
+            f"Missed {call['kind']} call",
+            f"{caller.get('display_name') or 'Someone'} called you.",
+            {"call_id": call_id, "conversation_id": call["conversation_id"], "kind": call["kind"]},
+        )
     broadcast_presence(call["caller_id"])
     broadcast_presence(call["callee_id"])
 
@@ -2599,8 +2755,42 @@ def on_socket_error(exc):  # pragma: no cover - defensive
 
 NOTIFICATION_KINDS = {
     "message", "group_message", "call", "missed_call", "group_call",
-    "status_reply", "group_member", "group_admin", "system",
+    "status_reply", "status_reaction", "group_member", "group_admin",
+    "follow", "system",
 }
+
+
+def push_target_for(kind: str, data: dict) -> str:
+    data = data or {}
+    if kind in {"message", "group_message"} and data.get("conversation_id"):
+        return f"/chat?c={data['conversation_id']}"
+    if kind in {"blog_comment", "blog_like"} and data.get("blog_id"):
+        return f"/blogs/{data['blog_id']}"
+    if kind in {"post_comment", "post_like"} and data.get("post_id"):
+        return f"/universe?post={data['post_id']}"
+    if kind == "status_reply":
+        return "/chat"
+    if data.get("group_id"):
+        return "/chat"
+    if data.get("announcement_id"):
+        return "/universe"
+    return "/notifications"
+
+
+def push_payload_for(record: dict) -> dict:
+    kind = record.get("kind") or "system"
+    data = record.get("data") or {}
+    return {
+        "title": record.get("title") or "BreadGram",
+        "body": record.get("body") or "",
+        "url": push_target_for(kind, data),
+        "icon": "/static/images/breadgram-icon.png",
+        "badge": "/static/images/breadgram-badge.png",
+        "tag": f"breadgram-{kind}-{record.get('id', '')}",
+        "kind": kind,
+        "data": data,
+        "timestamp": int(time.time() * 1000),
+    }
 
 
 def notify(user_id: str, kind: str, title: str, body: str = "", data: dict | None = None) -> dict:
@@ -2621,6 +2811,10 @@ def notify(user_id: str, kind: str, title: str, body: str = "", data: dict | Non
             keep = {i["id"] for i in mine[-200:]}
             items[:] = [i for i in items if i["user_id"] != user_id or i["id"] in keep]
     socketio.emit("notification", record, room=f"user:{user_id}")
+    try:
+        push_service.notify_async([user_id], push_payload_for(record), record["kind"])
+    except Exception:  # push must never break the request that produced the event
+        log.exception("push dispatch failed for %s", record["id"])
     return record
 
 
@@ -2646,6 +2840,145 @@ def api_notifications_read():
             if item["user_id"] == g.user_id and (not ids or item["id"] in ids):
                 item["read"] = True
     return ok({"cleared": True})
+
+
+# --------------------------------------------------------------------------------------
+# Web Push: VAPID key, subscriptions, preferences, test and admin broadcast
+# --------------------------------------------------------------------------------------
+
+
+@app.route("/vapid-public-key")
+def vapid_public_key():
+    key = push_service.get_public_key()
+    if not key:
+        return fail("Push notifications are not configured on this server", 503, "push_unavailable")
+    return ok({"public_key": key})
+
+
+@app.route("/sw.js")
+def service_worker():
+    response = send_from_directory(app.static_folder, "sw.js", mimetype="application/javascript")
+    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    response.headers["Service-Worker-Allowed"] = "/"
+    return response
+
+
+@app.route("/api/push/subscribe", methods=["POST"])
+@login_required
+def api_push_subscribe():
+    if not push_service.keys_configured():
+        return fail("Push notifications are not configured on this server", 503, "push_unavailable")
+    data = request.get_json(silent=True) or {}
+    subscription = data.get("subscription") if isinstance(data.get("subscription"), dict) else data
+    try:
+        row = push_service.save_subscription(
+            g.user_id,
+            subscription,
+            user_agent=request.headers.get("User-Agent", ""),
+            label=clean_text(data.get("label"), 60),
+        )
+    except ValueError as exc:
+        return fail(str(exc), 422, "invalid_subscription")
+    return ok({"subscribed": True, "subscription_id": row["id"], "devices": push_service.subscription_count(g.user_id)})
+
+
+@app.route("/api/push/unsubscribe", methods=["POST"])
+@login_required
+def api_push_unsubscribe():
+    endpoint = clean_text((request.get_json(silent=True) or {}).get("endpoint"), 2000)
+    if not endpoint:
+        return fail("Missing subscription endpoint", 422, "invalid_endpoint")
+    removed = push_service.remove_subscription(g.user_id, endpoint)
+    return ok({"removed": removed, "devices": push_service.subscription_count(g.user_id)})
+
+
+@app.route("/api/push/status")
+@login_required
+def api_push_status():
+    prefs = push_service.get_preferences(g.user_id)
+    return ok({
+        "configured": push_service.keys_configured(),
+        "devices": push_service.subscription_count(g.user_id),
+        "preferences": prefs,
+        "vapid_public_key": push_service.get_public_key(),
+    })
+
+
+@app.route("/api/push/preferences", methods=["GET", "POST"])
+@login_required
+def api_push_preferences():
+    if request.method == "GET":
+        return ok({"preferences": push_service.get_preferences(g.user_id)})
+    data = request.get_json(silent=True) or {}
+    prefs = push_service.set_preferences(g.user_id, data)
+    return ok({"preferences": push_service.get_preferences(g.user_id), "saved": True})
+
+
+@app.route("/api/push/test", methods=["POST"])
+@login_required
+def api_push_test():
+    if not push_service.keys_configured():
+        return fail("Push notifications are not configured on this server", 503, "push_unavailable")
+    if not push_service.get_active_subscriptions(g.user_id):
+        return fail("This account has no push subscription yet", 422, "no_subscription")
+    if not push_service.get_preferences(g.user_id)["enabled"]:
+        return fail("Push is turned off for this account", 409, "push_disabled")
+    payload = {
+        "title": "BreadGram test notification",
+        "body": "Push is working. Close the tab and you will still receive updates.",
+        "url": "/chat",
+        "icon": "/static/images/breadgram-icon.png",
+        "badge": "/static/images/breadgram-badge.png",
+        "tag": "breadgram-test",
+        "timestamp": int(time.time() * 1000),
+    }
+    result = push_service.send_push_to_user(g.user_id, payload)
+    return ok({"delivered": result["sent"], "failed": result["failed"], "results": result["results"]})
+
+
+@app.route("/api/push/send", methods=["POST"])
+@login_required
+def api_push_send():
+    """Administrator-only manual send or broadcast."""
+    me = get_user(g.user_id) or {}
+    if not me.get("is_platform_admin"):
+        return fail("Administrators only", 403, "forbidden")
+    data = request.get_json(silent=True) or {}
+    title = clean_text(data.get("title"), 120)
+    body = clean_text(data.get("body"), 240)
+    if not title:
+        return fail("A title is required", 422, "invalid_title")
+    payload = {
+        "title": title,
+        "body": body,
+        "url": clean_text(data.get("url"), 300) or "/notifications",
+        "icon": "/static/images/breadgram-icon.png",
+        "badge": "/static/images/breadgram-badge.png",
+        "tag": "breadgram-announcement",
+        "timestamp": int(time.time() * 1000),
+    }
+    target = clean_text(data.get("user_id"), 64)
+    if target:
+        if not get_user(target):
+            return fail("Unknown recipient", 404, "not_found")
+        recipients = [target]
+    elif data.get("broadcast"):
+        if not data.get("confirm"):
+            return fail("Broadcast needs confirm: true", 422, "confirmation_required")
+        recipients = [u["id"] for u in all_users() if not u.get("suspended")]
+    else:
+        return fail("Choose a recipient or set broadcast", 422, "invalid_target")
+    result = push_service.send_push_to_many(recipients, payload)
+    with admin_logs_store.transaction() as logs:
+        logs.append({
+            "id": new_id("log"),
+            "actor_id": g.user_id,
+            "action": "push_broadcast" if not target else "push_send",
+            "target": target or f"{len(recipients)} users",
+            "detail": title,
+            "created_at": now_iso(),
+        })
+    return ok({"recipients": len(recipients), "sent": result["sent"], "failed": result["failed"]})
 
 
 # --------------------------------------------------------------------------------------
@@ -3748,6 +4081,10 @@ def api_update_privacy():
             if value not in PRIVACY_LEVELS:
                 return fail(f"Invalid value for {field}", 422, "invalid_privacy")
             updates[field] = value
+        elif field == "account":
+            if value not in {"public", "private"}:
+                return fail("Account must be public or private", 422, "invalid_privacy")
+            updates["account"] = value
         elif field == "read_receipts":
             updates["read_receipts"] = bool(value)
     with users_store.transaction() as users:
@@ -3780,6 +4117,8 @@ def status_visible(status: dict, viewer_id: str | None) -> bool:
         return True
     if is_blocked_between(owner["id"], viewer_id):
         return False
+    if owner.get("suspended"):
+        return False
     privacy = status.get("privacy") or {}
     mode = privacy.get("mode", "contacts")
     selected = set(privacy.get("selected") or [])
@@ -3787,9 +4126,65 @@ def status_visible(status: dict, viewer_id: str | None) -> bool:
         return viewer_id not in selected
     if mode == "selected":
         return viewer_id in selected
+    if mode == "followers":
+        return is_following(viewer_id, owner["id"])
+    if mode == "close_friends":
+        return viewer_id in close_friend_ids(owner["id"])
     if mode == "contacts":
-        return viewer_id in contact_ids(owner["id"])
+        return viewer_id in contact_ids(owner["id"]) or is_following(viewer_id, owner["id"])
+    if account_is_private(owner) and not is_following(viewer_id, owner["id"]):
+        return False
     return True
+
+
+def status_media_path(status: dict) -> Path | None:
+    media = status.get("media") or {}
+    filename = media.get("filename")
+    if not filename:
+        return None
+    candidate = (STATUS_DIR / filename).resolve()
+    try:
+        candidate.relative_to(STATUS_DIR.resolve())
+    except ValueError:
+        return None
+    return candidate
+
+
+def purge_expired_statuses() -> dict:
+    """Drop expired statuses and their media. Safe to call on every listing."""
+    removed, files = [], []
+    with statuses_store.transaction() as items:
+        keep = []
+        for record in items:
+            if status_expired(record):
+                removed.append(record)
+                continue
+            keep.append(record)
+        if removed:
+            items[:] = keep
+    for record in removed:
+        path = status_media_path(record)
+        if path and path.exists():
+            with contextlib.suppress(OSError):
+                path.unlink()
+                files.append(path.name)
+    return {"removed": len(removed), "files": files}
+
+
+def status_reaction_summary(status: dict, viewer_id: str) -> dict:
+    reactions = status.get("reactions") or {}
+    counts: dict[str, int] = {}
+    for emoji in reactions.values():
+        counts[emoji] = counts.get(emoji, 0) + 1
+    return {
+        "counts": counts,
+        "total": len(reactions),
+        "mine": reactions.get(viewer_id, ""),
+        "viewers": [
+            {"user_id": uid, "emoji": emoji}
+            for uid, emoji in reactions.items()
+        ] if status.get("user_id") == viewer_id else [],
+    }
 
 
 def serialize_status(status: dict, viewer_id: str) -> dict:
@@ -3811,12 +4206,14 @@ def serialize_status(status: dict, viewer_id: str) -> dict:
         "viewed": viewer_id in (status.get("viewers") or []),
         "mine": status["user_id"] == viewer_id,
         "viewers": (status.get("viewers") or []) if status["user_id"] == viewer_id else [],
+        "reactions": status_reaction_summary(status, viewer_id),
     }
 
 
 @app.route("/api/statuses")
 @login_required
 def api_statuses():
+    purge_expired_statuses()
     all_statuses = [s for s in statuses_store.read() if not status_expired(s) and not s.get("deleted")]
     mine = [s for s in all_statuses if s["user_id"] == g.user_id]
     by_user: dict[str, list[dict]] = defaultdict(list)
@@ -3988,6 +4385,174 @@ def api_status_reply(status_id):
     broadcast_message(message, conv)
     notify(owner_id, "status_reply", "New reply to your status", text[:120], {"conversation_id": conv["id"], "status_id": status_id})
     return ok({"message": serialize_message(message, g.user_id, users_by_id())}, 201)
+
+
+@app.route("/api/statuses/<status_id>/reactions", methods=["POST"])
+@login_required
+def api_status_reaction(status_id):
+    emoji = clean_text((request.get_json(silent=True) or {}).get("emoji"), 8)
+    if emoji not in REACTIONS:
+        return fail("Unsupported reaction", 422, "invalid_reaction")
+    with statuses_store.transaction() as items:
+        record = next((s for s in items if s["id"] == status_id), None)
+        if not record or not status_visible(record, g.user_id):
+            return fail("Status not found", 404, "not_found")
+        reactions = record.setdefault("reactions", {})
+        if reactions.get(g.user_id) == emoji:
+            reactions.pop(g.user_id, None)
+            reacted = False
+        else:
+            reactions[g.user_id] = emoji
+            reacted = True
+        summary = {}
+        for value in reactions.values():
+            summary[value] = summary.get(value, 0) + 1
+        owner_id = record["user_id"]
+        record["reactions"] = reactions
+        media = record.get("media") or {}
+        preview = record.get("text") or media.get("caption") or "your status"
+    if reacted and owner_id != g.user_id:
+        actor = get_user(g.user_id) or {}
+        notify(
+            owner_id,
+            "status_reaction",
+            f"{actor.get('display_name') or 'Someone'} reacted {emoji}",
+            preview[:120],
+            {"status_id": status_id, "user_id": g.user_id, "emoji": emoji},
+        )
+    socketio.emit(
+        "status:reaction",
+        {"status_id": status_id, "user_id": g.user_id, "emoji": emoji if reacted else "", "reactions": summary},
+        room=f"user:{owner_id}",
+    )
+    return ok({"reacted": reacted, "emoji": emoji if reacted else "", "reactions": summary})
+
+
+# --------------------------------------------------------------------------------------
+# Follow graph: requests, followers, following, close friends
+# --------------------------------------------------------------------------------------
+
+
+def _follow_rows(user_ids: list[str]) -> list[dict]:
+    by_id = users_by_id()
+    out = []
+    for uid in user_ids:
+        person = public_user(by_id.get(uid), viewer_id=g.user_id)
+        if person:
+            out.append(person)
+    return out
+
+
+@app.route("/api/follow/requests")
+@login_required
+def api_follow_requests():
+    rows = [
+        r for r in follow_requests_store.read()
+        if r["to_id"] == g.user_id and r.get("status") == "pending"
+    ]
+    rows.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+    by_id = users_by_id()
+    return ok({
+        "requests": [
+            {
+                "id": r["id"],
+                "created_at": r["created_at"],
+                "user": public_user(by_id.get(r["from_id"]), viewer_id=g.user_id),
+            }
+            for r in rows
+        ]
+    })
+
+
+@app.route("/api/follow/requests/<request_id>/<action>", methods=["POST"])
+@login_required
+def api_follow_request_respond(request_id, action):
+    if action not in {"accept", "reject"}:
+        return fail("Unknown action", 404, "not_found")
+    request = respond_follow_request(clean_text(request_id, 64), g.user_id, action == "accept")
+    if not request:
+        return fail("Request not found", 404, "not_found")
+    return ok({"status": request["status"], "request_id": request["id"]})
+
+
+@app.route("/api/follow/status/<user_id>")
+@login_required
+def api_follow_status(user_id):
+    target = get_user(clean_text(user_id, 64))
+    if not target:
+        return fail("User not found", 404, "not_found")
+    request = pending_follow_request(g.user_id, target["id"])
+    return ok({
+        "following": is_following(g.user_id, target["id"]),
+        "follows_you": is_following(target["id"], g.user_id),
+        "requested": bool(request),
+        "request_id": request["id"] if request else "",
+        "private": account_is_private(target),
+        "follower_count": len(target.get("followers") or []),
+        "following_count": len(target.get("following") or []),
+    })
+
+
+@app.route("/api/followers/<user_id>")
+@login_required
+def api_followers(user_id):
+    target = get_user(clean_text(user_id, 64))
+    if not target:
+        return fail("User not found", 404, "not_found")
+    if account_is_private(target) and target["id"] != g.user_id and not is_following(g.user_id, target["id"]):
+        return fail("This account is private", 403, "private_account")
+    return ok({"users": _follow_rows(target.get("followers") or [])})
+
+
+@app.route("/api/following/<user_id>")
+@login_required
+def api_following(user_id):
+    target = get_user(clean_text(user_id, 64))
+    if not target:
+        return fail("User not found", 404, "not_found")
+    if account_is_private(target) and target["id"] != g.user_id and not is_following(g.user_id, target["id"]):
+        return fail("This account is private", 403, "private_account")
+    return ok({"users": _follow_rows(target.get("following") or [])})
+
+
+@app.route("/api/followers/<user_id>", methods=["DELETE"])
+@login_required
+def api_remove_follower(user_id):
+    if clean_text(user_id, 64) == g.user_id:
+        return fail("You cannot remove yourself", 422, "invalid")
+    if not is_following(clean_text(user_id, 64), g.user_id):
+        return fail("That person is not following you", 404, "not_found")
+    apply_follow_edge(clean_text(user_id, 64), g.user_id, False)
+    return ok({"removed": True})
+
+
+@app.route("/api/follow/suggestions")
+@login_required
+def api_follow_suggestions():
+    me = get_user(g.user_id) or {}
+    following = set(me.get("following") or [])
+    blocked = blocked_ids(g.user_id)
+    by_id = users_by_id()
+    candidates = []
+    for uid, user in by_id.items():
+        if uid == g.user_id or uid in following or uid in blocked or user.get("suspended"):
+            continue
+        mutual = len(set(user.get("followers") or []) & following)
+        candidates.append((mutual, user.get("display_name") or "", uid))
+    candidates.sort(key=lambda row: (-row[0], row[1].lower()))
+    return ok({"users": _follow_rows([row[2] for row in candidates[:12]])})
+
+
+@app.route("/api/follow/close-friends", methods=["GET", "POST"])
+@login_required
+def api_close_friends():
+    if request.method == "GET":
+        return ok({"users": _follow_rows(sorted(close_friend_ids(g.user_id)))})
+    ids = (request.get_json(silent=True) or {}).get("user_ids")
+    if not isinstance(ids, list):
+        return fail("user_ids must be a list", 422, "invalid")
+    saved = set_close_friends(g.user_id, [clean_text(i, 64) for i in ids])
+    return ok({"user_ids": saved, "users": _follow_rows(sorted(saved))})
 
 
 # --------------------------------------------------------------------------------------
@@ -4300,6 +4865,15 @@ def on_social_watch(data):
 # Bring older JSON documents up to the current schema without losing data.
 migrate_users()
 migrate_groups()
+
+# A fresh install has no push keys; create them once so Web Push works without
+# a manual step. Rotation stays a deliberate action (generate_vapid_keys.py --force).
+if not push_service.keys_configured():
+    try:
+        push_service.generate_keys()
+        log.info("Generated VAPID keys at %s", push_service.PRIVATE_KEY_PATH)
+    except Exception:  # cryptography missing or read-only data dir
+        log.warning("Web Push disabled: could not generate VAPID keys", exc_info=True)
 
 # WSGI entry point (gunicorn, uWSGI, PythonAnywhere, mod_wsgi ...).
 application = app
