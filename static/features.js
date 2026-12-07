@@ -17,6 +17,7 @@
   var toast = B.toast;
 
   var STATUS_COLORS = ['#0e7c6b', '#1f4e79', '#6b2d5c', '#7a3b1f', '#2f5233', '#1f2933', '#8a5a1f', '#3d3a8a'];
+  var STATUS_REACTIONS = ['❤️', '😂', '😮', '😢', '🙏', '👍'];
   var STATUS_MS = 5200;
 
   var view = 'chats';
@@ -138,6 +139,7 @@
     $('#statusCaptionField').hidden = true;
     $('#statusPrivacy').value = 'contacts';
     $('#statusSelectedField').hidden = true;
+    $('#statusPreviewText').textContent = 'Your status preview';
     buildSwatches();
     B.openModal($('#statusComposer'));
     setTimeout(function () { $('#statusText').focus(); }, 80);
@@ -190,10 +192,20 @@
     }).catch(function () {});
   }
 
+  function updateStatusPreview() {
+    var text = $('#statusText').value.trim();
+    var preview = $('#statusPreviewText');
+    var stage = $('#statusPreview');
+    if (!preview || !stage) return;
+    preview.textContent = text || 'Your status preview';
+    stage.style.background = selectedColor();
+  }
+
   function submitStatus(event) {
     event.preventDefault();
     var text = $('#statusText').value.trim();
     var file = $('#statusFile').files[0];
+    var caption = $('#statusCaption').value.trim();
     var privacy = $('#statusPrivacy').value;
     var selected = [];
     $$('#statusSelectedList .chip.is-on').forEach(function (chip) {
@@ -209,7 +221,7 @@
     if (file) {
       var form = new FormData();
       form.append('file', file);
-      form.append('caption', text);
+      form.append('caption', caption || text);
       form.append('privacy', privacy);
       selected.forEach(function (id) { form.append('selected', id); });
       promise = api('/api/statuses', { method: 'POST', form: form });
@@ -220,11 +232,16 @@
       });
     }
 
+    var submitBtn = $('#statusForm button[type="submit"]');
+    if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Posting…'; }
     promise.then(function () {
       closeModalById('statusComposer');
       toast('Status posted — visible for 24 hours.', 'success');
       loadStatuses();
-    }).catch(function (error) { toast(error.message, 'error'); });
+    }).catch(function (error) { toast(error.message, 'error'); })
+      .finally(function () {
+        if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = 'Post status'; }
+      });
   }
 
   function openStatusViewer(items, owner, index, mine) {
@@ -280,9 +297,14 @@
     }
 
     $('#statusCaption').textContent = item.caption || '';
-    $('#statusViews').textContent = viewer.mine
-      ? (item.view_count || 0) + ' view' + (item.view_count === 1 ? '' : 's')
-      : '';
+    renderStatusReactions(item);
+
+    var video = $('#statusBody video');
+    if (video) {
+      video.addEventListener('play', function () { if (viewer) viewer.paused = false; });
+      video.addEventListener('pause', function () { if (viewer) viewer.paused = true; });
+      video.addEventListener('ended', function () { nextStatus(1); });
+    }
 
     if (!viewer.mine) {
       api('/api/statuses/' + encodeURIComponent(item.id) + '/view', { method: 'POST', body: {} })
@@ -293,6 +315,48 @@
         .catch(function () {});
     }
     startStatusTimer();
+  }
+
+  function renderStatusReactions(item) {
+    var host = $('#statusReactions');
+    if (!host) return;
+    host.replaceChildren();
+    var reactions = item.reactions || { counts: {}, mine: '', total: 0 };
+
+    if (viewer.mine) {
+      var total = reactions.total || 0;
+      var summary = Object.keys(reactions.counts || {}).map(function (emoji) {
+        return emoji + ' ' + reactions.counts[emoji];
+      }).join('  ');
+      $('#statusViews').textContent = (item.view_count || 0) + ' view' + (item.view_count === 1 ? '' : 's') +
+        (total ? ' · ' + total + ' reaction' + (total === 1 ? '' : 's') : '');
+      if (summary) host.appendChild(el('span', { class: 'status-reactions__summary', text: summary }));
+      return;
+    }
+
+    $('#statusViews').textContent = '';
+    STATUS_REACTIONS.forEach(function (emoji) {
+      var button = el('button', {
+        class: 'status-reaction' + (reactions.mine === emoji ? ' is-on' : ''),
+        type: 'button',
+        title: 'React ' + emoji
+      }, emoji);
+      button.addEventListener('click', function () { reactToStatus(item, emoji); });
+      host.appendChild(button);
+    });
+  }
+
+  function reactToStatus(item, emoji) {
+    api('/api/statuses/' + encodeURIComponent(item.id) + '/reactions', { method: 'POST', body: { emoji: emoji } })
+      .then(function (data) {
+        item.reactions = {
+          counts: data.reactions || {},
+          mine: data.reacted ? emoji : '',
+          total: Object.keys(data.reactions || {}).reduce(function (sum, key) { return sum + data.reactions[key]; }, 0)
+        };
+        renderStatusReactions(item);
+      })
+      .catch(function (error) { toast(error.message, 'error'); });
   }
 
   function startStatusTimer() {
@@ -1210,14 +1274,94 @@
 
   /* --------------------------------------------------------------- privacy */
 
+  var PRIVACY_DEFAULTS = { account: 'public', status: 'contacts' };
+
   function loadPrivacy() {
     var privacy = (S.user && S.user.privacy) || {};
     $$('[data-privacy]').forEach(function (select) {
-      select.value = privacy[select.dataset.privacy] || 'everyone';
+      var field = select.dataset.privacy;
+      select.value = privacy[field] || PRIVACY_DEFAULTS[field] || 'everyone';
     });
     var receipts = $('#prefReadReceipts');
     if (receipts) receipts.checked = privacy.read_receipts !== false;
     loadBlocked();
+    loadFollowRequests();
+    loadCloseFriends();
+  }
+
+  function loadFollowRequests() {
+    var host = $('#followRequests');
+    if (!host) return;
+    api('/api/follow/requests').then(function (data) {
+      host.replaceChildren();
+      var rows = data.requests || [];
+      if (!rows.length) {
+        host.appendChild(el('p', { class: 'muted small', text: 'No pending requests.' }));
+        return;
+      }
+      rows.forEach(function (row) {
+        var person = row.user || {};
+        var item = el('div', { class: 'people-row' });
+        item.appendChild(userAvatar(person));
+        var body = el('div', { class: 'people-row__body' });
+        body.appendChild(el('strong', { text: person.display_name || 'Someone' }));
+        body.appendChild(el('small', { class: 'muted', text: '@' + (person.username || '') }));
+        item.appendChild(body);
+        var accept = el('button', { class: 'btn btn--primary btn--sm', type: 'button', text: 'Accept' });
+        var decline = el('button', { class: 'btn btn--ghost btn--sm', type: 'button', text: 'Decline' });
+        accept.addEventListener('click', function () { respondFollowRequest(row.id, 'accept', item); });
+        decline.addEventListener('click', function () { respondFollowRequest(row.id, 'reject', item); });
+        item.appendChild(accept);
+        item.appendChild(decline);
+        host.appendChild(item);
+      });
+    }).catch(function () {});
+  }
+
+  function respondFollowRequest(id, action, node) {
+    api('/api/follow/requests/' + encodeURIComponent(id) + '/' + action, { method: 'POST', body: {} })
+      .then(function () {
+        if (node) node.remove();
+        toast(action === 'accept' ? 'Request accepted.' : 'Request declined.', 'success', 1800);
+        if (action === 'accept' && $('#followRequests') && !$('#followRequests').children.length) {
+          $('#followRequests').appendChild(el('p', { class: 'muted small', text: 'No pending requests.' }));
+        }
+      })
+      .catch(function (error) { toast(error.message, 'error'); });
+  }
+
+  function loadCloseFriends() {
+    var host = $('#closeFriends');
+    if (!host) return;
+    api('/api/follow/close-friends').then(function (data) {
+      var chosen = new Set((data.users || []).map(function (u) { return u.id; }));
+      api('/api/contacts').then(function (contactData) {
+        host.replaceChildren();
+        var people = (contactData.contacts || []).slice();
+        (data.users || []).forEach(function (person) {
+          if (!people.some(function (p) { return p.id === person.id; })) people.push(person);
+        });
+        if (!people.length) {
+          host.appendChild(el('p', { class: 'muted small', text: 'Add contacts to build a close friends list.' }));
+          return;
+        }
+        people.forEach(function (person) {
+          var chip = el('button', {
+            class: 'chip' + (chosen.has(person.id) ? ' is-on' : ''),
+            type: 'button'
+          });
+          chip.appendChild(userAvatar(person));
+          chip.appendChild(el('span', { text: person.display_name }));
+          chip.addEventListener('click', function () {
+            if (chosen.has(person.id)) chosen.delete(person.id); else chosen.add(person.id);
+            chip.classList.toggle('is-on', chosen.has(person.id));
+            api('/api/follow/close-friends', { method: 'POST', body: { user_ids: Array.from(chosen) } })
+              .catch(function (error) { toast(error.message, 'error'); });
+          });
+          host.appendChild(chip);
+        });
+      }).catch(function () {});
+    }).catch(function () {});
   }
 
   function savePrivacy(event) {
@@ -1552,6 +1696,7 @@
       openStatusComposer();
     });
     $('#statusForm').addEventListener('submit', submitStatus);
+    $('#statusText').addEventListener('input', updateStatusPreview);
     $('#statusFile').addEventListener('change', function () {
       $('#statusCaptionField').hidden = !$('#statusFile').files[0];
     });
