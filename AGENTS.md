@@ -26,6 +26,25 @@ process blocks forever — the guard tracks nesting per thread (`self._local.dep
 the held lock. Do not call `read()` from inside `transaction()` expecting fresh data; it
 returns the pre-transaction snapshot. Prefer reading the yielded list directly.
 
+## MongoDB backend
+
+`mongo_store.make_store(name, default, data_dir)` returns a `MongoStore` when
+`MONGODB_URI` is set and a `JsonStore` otherwise — both expose `read()` and
+`transaction()`, so call sites do not branch on the backend. Collection names are the
+JSON file stems; list stores keep one doc per record with `_id` = the record `id`, dict
+stores keep `{"_id": "root", "data": {...}}`.
+
+`transaction()` takes a per-store thread lock plus a lease document in `_locks`
+(30 s, `MONGODB_LEASE_SECONDS`), then diffs before/after and writes only changed
+records with `bulk_write`. Nested transactions reuse the lease via `self._local.depth`.
+Indexes are created lazily from `before_request`, never at import (PythonAnywhere kills
+slow imports). `migrate_to_mongo.py` is idempotent, backs up JSON first, and never
+touches the JSON files — keep it that way.
+
+Still a whole-collection read per `read()`: fine at personal scale, the known gap if
+the dataset grows. Test with a local `mongo:7` container; there are no Atlas credentials
+in this environment, so Atlas itself is untested.
+
 ## Groups
 
 Membership is the conversation `participants` list; permissions come from `group_roles()`,

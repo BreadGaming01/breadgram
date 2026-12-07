@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-from jsonstore import JsonStore
+from mongo_store import make_store
 
 log = logging.getLogger("breadgram.push")
 
@@ -35,9 +35,9 @@ PUBLIC_KEY_PATH = Path(
 PUSH_TIMEOUT = float(os.environ.get("PUSH_TIMEOUT", "8"))
 VAPID_SUBJECT = os.environ.get("VAPID_SUBJECT") or "mailto:admin@breadgram.local"
 
-subscriptions_store = JsonStore(DATA_DIR / "push_subscriptions.json", list)
-preferences_store = JsonStore(DATA_DIR / "push_preferences.json", dict)
-outbox_store = JsonStore(DATA_DIR / "push_outbox.json", list)
+subscriptions_store = make_store("push_subscriptions", list, DATA_DIR)
+preferences_store = make_store("push_preferences", dict, DATA_DIR)
+outbox_store = make_store("push_outbox", list, DATA_DIR)
 
 # Notification kinds a user can switch off. Anything not listed is always sent.
 TOGGLEABLE_KINDS = (

@@ -120,8 +120,47 @@ Missing files are created automatically.
 process-local lock. That is fine for a personal server with a handful of people.
 It does **not** scale: run exactly one process (no `--workers > 1`, no multiple
 gunicorn workers) and expect writes to be the bottleneck as the message file grows.
-Moving to SQLite or Postgres later means replacing the four `read_json` /
-`write_json` helpers in `app.py` — the rest of the code does not care.
+
+### MongoDB storage
+
+Set `MONGODB_URI` and the same stores are served by MongoDB instead — one
+collection per JSON file, same record shape. Nothing else in the application
+changes; `mongo_store.make_store()` returns a `MongoStore` when the URI is set and
+a `JsonStore` when it is not.
+
+```bash
+export MONGODB_URI='mongodb+srv://user:pass@cluster.mongodb.net/?retryWrites=true&w=majority'
+export MONGODB_DATABASE=breadgram
+
+python migrate_to_mongo.py --dry-run   # what would be copied
+python migrate_to_mongo.py             # copy + create indexes + verify
+python migrate_to_mongo.py --verify    # re-compare JSON and MongoDB
+python app.py
+```
+
+The migration copies every `data/*.json` file, keeps the original ids, backs the
+JSON files up to `data/backup/<timestamp>/` first, and never deletes or edits the
+JSON files — they stay as the rollback path. Re-running it is safe: records are
+upserted by id, so nothing is duplicated. Interrupted runs resume on the next run.
+
+List stores (`users`, `messages`, ...) keep one document per record, `_id` = the
+record's existing `id`. Dict stores (`settings`, `contacts`, `followers`,
+`push_preferences`) keep a single `{"_id": "root", "data": {...}}` document.
+
+Writes take a per-collection lease in `_locks` (30 s, renewed per transaction), so
+two worker processes cannot interleave a read-modify-write; only changed records
+are written back (`bulk_write`), not the whole collection. Indexes are created on
+first request (23 of them: unique username/email, conversation timelines,
+notification inboxes, status expiry, ...). If legacy data contains duplicates, the
+unique index degrades to a non-unique one with a warning instead of failing.
+
+**Known gap.** The application still reads whole collections into Python and
+filters there — the store API predates MongoDB. At personal scale (hundreds of
+records) this is fine and keeps every existing code path working unchanged. A
+proper query layer (`MongoStore.find()` is already available) is the next step if
+the dataset grows; do not mistake this for a fully optimised MongoDB data model.
+
+MongoDB 5.0+ is required (dict stores use nested documents; Atlas ships 6/7).
 
 ## Calling: what actually works where
 
@@ -434,6 +473,27 @@ static/
   logo.svg           brand mark
   favicon.svg        app icon
 ```
+
+## Pending integrations (not implemented)
+
+Breadgram runs on its own Flask accounts today. Three integrations from the target
+architecture are **not** in the codebase, because implementing them needs
+credentials and accounts that only the owner can create, and shipping untested
+auth or upload code into a working app would be worse than leaving it out:
+
+| Service | Intended role | Status |
+| --- | --- | --- |
+| MongoDB Atlas | primary database | **done** — code + migration tested against MongoDB 7; point `MONGODB_URI` at Atlas |
+| Clerk | authentication, Google sign-in | not started — needs a Clerk application |
+| Firebase | presence, typing relay, FCM push | not started — needs a Firebase project + service account |
+| Google Drive | large-file storage | not started — needs an OAuth client + consent |
+
+`presence`, `typing` and push notifications currently work without Firebase:
+presence is tracked in-process from Socket.IO connections, typing is a Socket.IO
+event, and push uses the Web Push/VAPID stack in `push_service.py`.
+
+When credentials exist, each integration is additive and can be verified end to
+end before it is switched on. `.env.example` lists the variable names they will use.
 
 ## Known quirks
 

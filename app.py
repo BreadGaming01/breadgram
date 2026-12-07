@@ -54,7 +54,7 @@ from flask_socketio import SocketIO, emit, join_room
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from jsonstore import JsonStore
+from mongo_store import database_name, ensure_indexes, make_store, mongo_enabled, ping as mongo_ping
 import push_service
 
 try:  # POSIX only; Windows dev machines simply fall back to the thread lock.
@@ -157,33 +157,33 @@ socketio = SocketIO(
 serializer = URLSafeTimedSerializer(app.config["SECRET_KEY"], salt="breadgram-auth")
 
 # --------------------------------------------------------------------------------------
-# JSON storage
+# Storage — MongoDB when MONGODB_URI is set, JSON files otherwise
 # --------------------------------------------------------------------------------------
 
 
-users_store = JsonStore(DATA_DIR / "users.json", list)
-conversations_store = JsonStore(DATA_DIR / "conversations.json", list)
-messages_store = JsonStore(DATA_DIR / "messages.json", list)
-calls_store = JsonStore(DATA_DIR / "calls.json", list)
-settings_store = JsonStore(DATA_DIR / "settings.json", lambda: {"version": 1, "link_previews": {}})
-groups_store = JsonStore(DATA_DIR / "groups.json", list)
-contacts_store = JsonStore(DATA_DIR / "contacts.json", lambda: {"contacts": [], "blocks": []})
-statuses_store = JsonStore(DATA_DIR / "statuses.json", list)
-notifications_store = JsonStore(DATA_DIR / "notifications.json", list)
+users_store = make_store("users", list, DATA_DIR)
+conversations_store = make_store("conversations", list, DATA_DIR)
+messages_store = make_store("messages", list, DATA_DIR)
+calls_store = make_store("calls", list, DATA_DIR)
+settings_store = make_store("settings", lambda: {"version": 1, "link_previews": {}}, DATA_DIR)
+groups_store = make_store("groups", list, DATA_DIR)
+contacts_store = make_store("contacts", lambda: {"contacts": [], "blocks": []}, DATA_DIR)
+statuses_store = make_store("statuses", list, DATA_DIR)
+notifications_store = make_store("notifications", list, DATA_DIR)
 
 # Social platform stores
-blogs_store = JsonStore(DATA_DIR / "blogs.json", list)
-blog_comments_store = JsonStore(DATA_DIR / "blog_comments.json", list)
-public_posts_store = JsonStore(DATA_DIR / "public_posts.json", list)
-post_comments_store = JsonStore(DATA_DIR / "post_comments.json", list)
-reactions_store = JsonStore(DATA_DIR / "reactions.json", list)
-followers_store = JsonStore(DATA_DIR / "followers.json", lambda: {"edges": []})
-bookmarks_store = JsonStore(DATA_DIR / "bookmarks.json", list)
-polls_store = JsonStore(DATA_DIR / "polls.json", list)
-events_store = JsonStore(DATA_DIR / "events.json", list)
-reports_store = JsonStore(DATA_DIR / "reports.json", list)
-admin_logs_store = JsonStore(DATA_DIR / "admin_logs.json", list)
-platform_announcements_store = JsonStore(DATA_DIR / "platform_announcements.json", list)
+blogs_store = make_store("blogs", list, DATA_DIR)
+blog_comments_store = make_store("blog_comments", list, DATA_DIR)
+public_posts_store = make_store("public_posts", list, DATA_DIR)
+post_comments_store = make_store("post_comments", list, DATA_DIR)
+reactions_store = make_store("reactions", list, DATA_DIR)
+followers_store = make_store("followers", lambda: {"edges": []}, DATA_DIR)
+bookmarks_store = make_store("bookmarks", list, DATA_DIR)
+polls_store = make_store("polls", list, DATA_DIR)
+events_store = make_store("events", list, DATA_DIR)
+reports_store = make_store("reports", list, DATA_DIR)
+admin_logs_store = make_store("admin_logs", list, DATA_DIR)
+platform_announcements_store = make_store("platform_announcements", list, DATA_DIR)
 
 # Serialises operations that touch more than one store (send message + bump conversation).
 MULTI_STORE_LOCK = threading.RLock()
@@ -324,7 +324,7 @@ def contact_ids(user_id: str) -> set[str]:
 # Social graph: follow, requests, close friends
 # --------------------------------------------------------------------------------------
 
-follow_requests_store = JsonStore(DATA_DIR / "follow_requests.json", list)
+follow_requests_store = make_store("follow_requests", list, DATA_DIR)
 
 
 def account_is_private(user: dict | None) -> bool:
@@ -4840,9 +4840,34 @@ def server_error(_error):  # pragma: no cover - defensive
     return render_template("auth.html", mode="login", fatal="Something went wrong. Please try again."), 500
 
 
+_indexes_ready = False
+
+
+@app.before_request
+def _ensure_mongo_indexes_once():
+    """Create indexes on first use instead of at import (PythonAnywhere blocks import-time I/O)."""
+    global _indexes_ready
+    if _indexes_ready or not mongo_enabled():
+        return None
+    _indexes_ready = True
+    try:
+        ensure_indexes()
+    except Exception as exc:  # pragma: no cover - depends on the deployment
+        app.logger.warning("Could not ensure MongoDB indexes: %s", exc)
+    return None
+
+
 @app.route("/api/health")
 def health():
-    return ok({"status": "up", "users": len(all_users()), "time": now_iso()})
+    payload = {
+        "status": "up",
+        "users": len(all_users()),
+        "time": now_iso(),
+        "storage": "mongodb" if mongo_enabled() else "json",
+    }
+    if mongo_enabled():
+        payload["mongodb"] = {"database": database_name(), "reachable": mongo_ping()}
+    return ok(payload)
 
 
 # Social platform (blogs, universe, creator profiles, polls, events, moderation).

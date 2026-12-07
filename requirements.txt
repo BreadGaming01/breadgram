@@ -12,3 +12,6 @@ requests==2.32.3          # link previews, push delivery
 pywebpush==2.5.0
 py-vapid==1.9.6
 cryptography==51.0.0      # VAPID key generation and P-256 push encryption
+
+# MongoDB (optional): set MONGODB_URI to store data in MongoDB instead of JSON files
+pymongo==4.20.2           # official MongoDB driver, pooled connections
