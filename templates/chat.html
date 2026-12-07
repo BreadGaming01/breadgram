@@ -82,6 +82,18 @@
       {% endif %}
     </nav>
 
+    <div class="push-banner" id="pushBanner" hidden>
+      <svg class="icon" aria-hidden="true"><use href="#i-bell"></use></svg>
+      <div class="push-banner__text">
+        <strong>Never miss a call</strong>
+        <small>Turn on notifications to get messages and ringing calls when BreadGram is closed.</small>
+      </div>
+      <button class="btn btn--primary btn--sm" id="pushBannerEnable" type="button">Enable</button>
+      <button class="icon-btn" id="pushBannerDismiss" type="button" aria-label="Dismiss">
+        <svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg>
+      </button>
+    </div>
+
     <div class="segmented" id="filterTabs" role="tablist" aria-label="Conversation filters">
       <button class="segmented__item is-active" data-filter="all" role="tab" aria-selected="true" type="button">All</button>
       <button class="segmented__item" data-filter="unread" role="tab" aria-selected="false" type="button">Unread</button>
@@ -440,6 +452,22 @@
               <input type="checkbox" id="prefSound">
               <i class="switch" aria-hidden="true"></i>
             </label>
+            <label class="switch-row">
+              <span><strong>Show message previews</strong><small>Include the message text in push notifications. Off by default.</small></span>
+              <input type="checkbox" id="pushPreview">
+              <i class="switch" aria-hidden="true"></i>
+            </label>
+          </div>
+
+          <div class="pref-group">
+            <h4>Push notifications</h4>
+            <p class="muted small" id="pushStatusText">Checking this browser…</p>
+            <div class="pref-actions">
+              <button class="btn btn--primary btn--sm" id="pushEnableBtn" type="button">Enable push</button>
+              <button class="btn btn--ghost btn--sm" id="pushDisableBtn" type="button" hidden>Turn off on this device</button>
+              <button class="btn btn--ghost btn--sm" id="pushTestBtn" type="button" hidden>Send test</button>
+            </div>
+            <p class="muted small">Calls ring your device even when BreadGram is closed. Push needs HTTPS and a browser that supports the Push API.</p>
           </div>
 
           <div class="pref-group">
@@ -451,6 +479,13 @@
         <section class="settings__panel" data-panel="privacy">
           <div class="pref-group">
             <h4>Privacy</h4>
+            <label class="field field--row">
+              <span>Account</span>
+              <select data-privacy="account">
+                <option value="public">Public</option>
+                <option value="private">Private — approve followers</option>
+              </select>
+            </label>
             <label class="field field--row">
               <span>Last seen</span>
               <select data-privacy="last_seen">
@@ -496,6 +531,17 @@
               <input type="checkbox" id="prefReadReceipts">
               <i class="switch" aria-hidden="true"></i>
             </label>
+          </div>
+
+          <div class="pref-group">
+            <h4>Follow requests</h4>
+            <div class="people-list" id="followRequests"></div>
+          </div>
+
+          <div class="pref-group">
+            <h4>Close friends</h4>
+            <p class="muted small">Statuses shared with close friends are only visible to the people you pick here.</p>
+            <div class="chip-select" id="closeFriends"></div>
           </div>
 
           <div class="pref-group">
@@ -659,32 +705,6 @@
 <input type="file" id="photoInput" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm" hidden multiple>
 <input type="file" id="docInput" accept=".pdf,.txt,.md,.csv,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip,.rar,.7z,.rtf,.odt,.epub" hidden>
 
-<!-- ─────────────────────────────  Status & calls views  ───────────────────────────── -->
-    <div class="panel-view" id="statusView" hidden>
-      <button class="status-mine" id="statusMine" type="button">
-        <span class="status-mine__ring"><img class="avatar" id="statusMineAvatar" alt=""></span>
-        <span class="status-mine__text">
-          <strong>My status</strong>
-          <small id="statusMineHint">Tap to add a status update</small>
-        </span>
-        <span class="status-mine__add" id="statusAddBtn" role="button" aria-label="Add status">
-          <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
-        </span>
-      </button>
-      <h3 class="panel-title">Recent updates</h3>
-      <div class="status-rings" id="statusRings"></div>
-      <p class="muted small panel-note" id="statusEmpty" hidden>No status updates in the last 24 hours.</p>
-    </div>
-
-    <div class="panel-view" id="callsView" hidden>
-      <div class="panel-head">
-        <h3 class="panel-title">Calls</h3>
-        <button class="link-btn" id="clearCalls" type="button">Clear</button>
-      </div>
-      <div class="call-list" id="callList"></div>
-      <p class="muted small panel-note" id="callsEmpty" hidden>No calls yet.</p>
-    </div>
-
 <!-- ─────────────────────────────  Status composer  ───────────────────────────── -->
 <div class="modal" id="statusComposer" hidden>
   <div class="modal__backdrop" data-close-modal></div>
@@ -696,6 +716,9 @@
       </button>
     </header>
     <form id="statusForm" class="form form--tight">
+      <div class="status-preview" id="statusPreview" aria-hidden="true">
+        <p id="statusPreviewText">Your status preview</p>
+      </div>
       <label class="field">
         <span class="field__label">Text</span>
         <textarea id="statusText" rows="3" maxlength="700" placeholder="What are you up to?"></textarea>
@@ -716,6 +739,8 @@
         <span class="field__label">Who can see this</span>
         <select id="statusPrivacy">
           <option value="contacts">My contacts</option>
+          <option value="followers">My followers</option>
+          <option value="close_friends">Close friends only</option>
           <option value="everyone">Everyone</option>
           <option value="selected">Only selected people</option>
           <option value="except">Everyone except…</option>
@@ -756,6 +781,7 @@
     </button>
     <footer class="status-viewer__foot">
       <p class="status-viewer__caption" id="statusCaption"></p>
+      <div class="status-reactions" id="statusReactions"></div>
       <span class="status-viewer__views" id="statusViews"></span>
       <form class="status-viewer__reply" id="statusReplyForm">
         <input type="text" id="statusReplyInput" placeholder="Reply to status" maxlength="500" autocomplete="off">
@@ -1072,5 +1098,6 @@
 <script src="{{ asset('calls.js') }}"></script>
 <script src="{{ asset('app.js') }}"></script>
 <script src="{{ asset('features.js') }}"></script>
+<script src="{{ asset('push.js') }}"></script>
 </body>
 </html>

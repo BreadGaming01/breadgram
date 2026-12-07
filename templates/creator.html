@@ -8,13 +8,13 @@
     <img class="s-avatar s-avatar--xl" src="{{ creator.avatar_url or url_for('static', filename='favicon.svg') }}" alt="">
     <div class="s-profile__info">
       <h1>{{ creator.display_name }}</h1>
-      <p class="muted">@{{ creator.username }}{% if creator.role in ['admin', 'owner'] %} · <span class="s-chip s-chip--official">Breadgram staff</span>{% endif %}</p>
+      <p class="muted">@{{ creator.username }}{% if creator.role in ['admin', 'owner'] %} · <span class="s-chip s-chip--official">Breadgram staff</span>{% endif %}{% if is_private %} · <span class="s-chip">Private</span>{% endif %}</p>
       {% if creator.bio %}<p class="s-profile__bio">{{ creator.bio }}</p>{% endif %}
       <div class="s-profile__stats">
-        <span><strong>{{ blogs|length }}</strong> blogs</span>
-        <span><strong>{{ posts|length }}</strong> posts</span>
-        <span><strong>{{ creator.followers }}</strong> followers</span>
-        <span><strong>{{ creator.following }}</strong> following</span>
+        <button class="s-stat" type="button" data-profile-list="blogs"><strong>{{ blogs|length }}</strong> blogs</button>
+        <button class="s-stat" type="button" data-profile-list="posts"><strong>{{ posts|length }}</strong> posts</button>
+        <button class="s-stat" type="button" data-profile-list="followers"><strong>{{ followers_list|length }}</strong> followers</button>
+        <button class="s-stat" type="button" data-profile-list="following"><strong>{{ following_list|length }}</strong> following</button>
         <span><strong>{{ likes_received }}</strong> likes received</span>
       </div>
       <p class="muted small">Joined {{ creator.created_at[:10] if creator.created_at else '—' }}{% if creator.last_seen %} · last seen {{ creator.last_seen|time_ago }}{% endif %}</p>
@@ -24,8 +24,10 @@
       <a class="btn btn--ghost" href="{{ url_for('chat_page') }}">Open chats</a>
       <a class="btn btn--primary" href="{{ url_for('social.blog_editor_page') }}">Write a blog</a>
       {% else %}
-      <button class="btn {{ 'btn--ghost' if following else 'btn--primary' }}" type="button" data-follow="{{ creator.id }}" data-following="{{ '1' if following else '0' }}">
-        {{ 'Following' if following else 'Follow' }}
+      <button class="btn {{ 'btn--ghost' if following or requested else 'btn--primary' }}" type="button"
+              data-follow="{{ creator.id }}" data-following="{{ '1' if following else '0' }}"
+              data-requested="{{ '1' if requested else '0' }}">
+        {% if following %}Following{% elif requested %}Requested{% else %}Follow{% endif %}
       </button>
       <button class="btn btn--ghost" type="button" data-share-url="{{ request.url }}">Share profile</button>
       <button class="btn btn--ghost" type="button" data-report data-target-type="profile" data-target-id="{{ creator.id }}">Report</button>
@@ -34,7 +36,50 @@
   </div>
 </section>
 
-<section class="s-section">
+<div class="s-profile-lists">
+  <section class="s-section" data-profile-panel="followers" hidden>
+    <div class="s-section__head"><h2>Followers</h2><span class="muted small">{{ followers_list|length }}</span></div>
+    {% if followers_list %}
+    <div class="s-people">
+      {% for person in followers_list %}
+      <a class="s-person" href="{{ url_for('social.creator_page', username=person.username) }}">
+        <img class="s-avatar" src="{{ person.avatar_url or url_for('static', filename='favicon.svg') }}" alt="">
+        <span><strong>{{ person.display_name }}</strong><small>@{{ person.username }}</small></span>
+      </a>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="s-empty"><p>No followers yet.</p></div>
+    {% endif %}
+  </section>
+
+  <section class="s-section" data-profile-panel="following" hidden>
+    <div class="s-section__head"><h2>Following</h2><span class="muted small">{{ following_list|length }}</span></div>
+    {% if following_list %}
+    <div class="s-people">
+      {% for person in following_list %}
+      <a class="s-person" href="{{ url_for('social.creator_page', username=person.username) }}">
+        <img class="s-avatar" src="{{ person.avatar_url or url_for('static', filename='favicon.svg') }}" alt="">
+        <span><strong>{{ person.display_name }}</strong><small>@{{ person.username }}</small></span>
+      </a>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="s-empty"><p>Not following anyone yet.</p></div>
+    {% endif %}
+  </section>
+</div>
+
+{% if locked %}
+<div class="s-section">
+  <div class="s-empty">
+    <h3>This account is private</h3>
+    <p>Follow {{ creator.display_name }} to see their blogs, posts and statuses.</p>
+    {% if requested %}<p class="muted small">Your follow request is waiting for approval.</p>{% endif %}
+  </div>
+</div>
+{% else %}
+<section class="s-section" data-profile-panel="blogs">
   <div class="s-section__head"><h2>Published blogs</h2><span class="muted small">{{ blogs|length }}</span></div>
   {% if blogs %}
   <div class="s-grid">
@@ -56,7 +101,30 @@
   {% endif %}
 </section>
 
-<section class="s-section">
+<script>
+  (function () {
+    var buttons = Array.prototype.slice.call(document.querySelectorAll('[data-profile-list]'));
+    var panels = {};
+    document.querySelectorAll('[data-profile-panel]').forEach(function (panel) {
+      panels[panel.dataset.profilePanel] = panel;
+    });
+
+    function show(key) {
+      buttons.forEach(function (button) {
+        button.classList.toggle('is-active', button.dataset.profileList === key);
+      });
+      Object.keys(panels).forEach(function (name) {
+        panels[name].hidden = name !== key;
+      });
+    }
+
+    buttons.forEach(function (button) {
+      button.addEventListener('click', function () { show(button.dataset.profileList); });
+    });
+  })();
+</script>
+
+<section class="s-section" data-profile-panel="posts">
   <div class="s-section__head"><h2>Public posts</h2><span class="muted small">{{ posts|length }}</span></div>
   {% if posts %}
   <div class="s-feed">
@@ -82,6 +150,7 @@
   <div class="s-empty"><p>No public posts yet.</p></div>
   {% endif %}
 </section>
+{% endif %}
 {% endblock %}
 
 {% block page_script %}

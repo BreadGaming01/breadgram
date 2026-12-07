@@ -24,6 +24,9 @@ the JSON API and the uploaded files.
 - Status updates (text and image) with viewers and 24-hour expiry
 - Contacts, favourites, blocking, per-chat mute and archive
 - Notification centre, desktop notifications and a soft in-app chime
+- **Web Push** (VAPID): messages, missed calls and social activity reach the
+  device even when the tab is closed, with a per-kind mute list and an opt-in
+  message preview
 - Profiles (avatar, display name, bio), presence, last seen, "in a call" state
 - Privacy settings (last seen, online status, photo, about, status updates)
 - Light and dark themes, remembered per browser
@@ -86,6 +89,13 @@ All settings are environment variables; every one is optional.
 | `SECRET_KEY` | generated | Session signing key. A random key is written to `data/.secret_key` if unset. **Set it explicitly in production** so sessions survive restarts. |
 | `ALLOWED_ORIGINS` | `*` | Comma-separated origins allowed to open a Socket.IO connection |
 | `MAX_UPLOAD_MB` | `32` | Maximum upload size |
+| `SOCKETIO_ASYNC_MODE` | `threading` | Socket.IO async mode. Keep `threading` on a normal WSGI host; use `eventlet` when the host runs an eventlet/gevent worker |
+| `BREADGRAM_DATA_DIR` | `./data` | Where the JSON files live (useful for read-only code directories) |
+| `BREADGRAM_UPLOAD_DIR` | `./uploads` | Where uploads live |
+| `COOKIE_SECURE` | `0` | `1` marks the session cookie `Secure` — set it when serving only over HTTPS |
+| `VAPID_SUBJECT` | `mailto:admin@example.com` | Contact address sent with every Web Push request |
+| `VAPID_PUBLIC_KEY` / `VAPID_PRIVATE_KEY` | generated | Optional override; by default keys are generated once into `data/vapid_*.pem` |
+| `PUSH_TIMEOUT` | `8` | Seconds to wait for a push service before giving up and queueing the job |
 | `STUN_URL` | `stun:stun.l.google.com:19302` | STUN server handed to browsers |
 | `TURN_URL` | unset | TURN server URL, e.g. `turn:turn.example.com:3478` |
 | `TURN_USERNAME` / `TURN_CREDENTIAL` | unset | TURN credentials |
@@ -127,6 +137,52 @@ Moving to SQLite or Postgres later means replacing the four `read_json` /
   stay silent or show no video. This is a network limitation, not a bug.
 - To add TURN, run coturn and set `TURN_URL`, `TURN_USERNAME`, `TURN_CREDENTIAL`.
 
+## Notifications (Web Push)
+
+Socket.IO only reaches an open tab. Web Push reaches the device when the tab is
+closed, which is what makes missed calls and messages useful on a phone.
+
+- On first start the server generates a VAPID key pair into `data/vapid_private.pem`
+  and `data/vapid_public.txt`. The private key is `0600`, never served, and must be
+  backed up with the rest of `data/`. `python generate_vapid_keys.py --force`
+  rotates it — every device then has to enable push again.
+- Each browser subscribes through a service worker (`/sw.js`, scope `/`). The
+  subscription is stored per account, so one account can ring several devices and
+  one device can hold several accounts.
+- Messages, missed calls, new followers, group additions, blog comments and likes
+  each produce a push, filtered by the account's master switch and per-kind list.
+- `message_preview` is off by default: the notification reads "New message from
+  Alice" unless the account opts into text previews.
+- Delivery runs in a worker thread, so a slow push service never delays sending a
+  message. Failures are written to `data/push_outbox.json` and retried with
+  backoff by `tasks/process_push_queue.py`.
+- Endpoints that answer `404`/`410` are retired automatically.
+
+Honest limits:
+
+- **HTTPS is required** (`http://localhost` also counts). On iOS, Safari only
+  delivers push to sites added to the Home Screen (16.4+), and only after the user
+  taps "Enable".
+- Push needs the browser vendor's push service (`fcm.googleapis.com`,
+  `updates.push.services.mozilla.com`, ...). A network that blocks those hosts
+  receives nothing, and the settings screen will say so.
+- Notification permission can only be requested after a click, so the app shows a
+  banner and a button in Settings instead of prompting on load.
+
+## Scheduled tasks
+
+Three small scripts keep storage tidy. They are plain Python files, so cron,
+systemd timers, PythonAnywhere tasks or any scheduler can run them:
+
+| Script | Suggested cadence | What it does |
+| --- | --- | --- |
+| `tasks/process_push_queue.py` | every 5 minutes | Retries push jobs that failed or were queued while the site was down |
+| `tasks/cleanup_expired_statuses.py` | hourly | Deletes statuses past their 24-hour TTL together with their media |
+| `tasks/prune_storage.py` | weekly | Drops old notifications, finished push jobs and orphaned uploads (`--dry-run` previews) |
+
+Run them with the same `BREADGRAM_DATA_DIR` / `BREADGRAM_UPLOAD_DIR` environment as
+the app; each prints a one-line JSON summary.
+
 ## Testing with two accounts
 
 1. Start the server: `python app.py`.
@@ -138,6 +194,32 @@ Moving to SQLite or Postgres later means replacing the four `read_json` /
 7. Refresh both tabs — history is still there (it lives in `data/messages.json`).
 8. Click the phone or camera icon in the chat header to place a call. Accept it in
    the other window. Use `localhost` or HTTPS so the browser grants device access.
+9. Open **Settings → Notifications**, press **Enable push**, allow the prompt, then
+   **Send test**. A notification should appear even with the tab in the background.
+   Close the tab, send a message from the other account, and the notification
+   should still arrive (this needs HTTPS or `localhost`).
+
+### What is verified, and how
+
+The repository is tested with throwaway HTTP clients against a live server, not by
+clicking buttons and assuming. The checks below all pass on a clean data directory:
+
+| Area | Checks |
+| --- | --- |
+| Accounts | register, duplicate username rejected, login, logout, session survives restart, profile edit, avatar upload, password change |
+| Messaging | send, receive, history paging, read receipts, edit, delete for me / everyone, reactions, pins, stars, forwarding, search, link previews |
+| Realtime | Socket.IO delivery, typing start/stop, presence, in-app notification, delivery/read status events |
+| Calls | invite, accept, reject, end, busy signal for a second call, missed-call notification, WebRTC offer/answer/ICE relay |
+| Uploads | image, video, audio and document uploads served back to the other account with correct type and size |
+| Status | create, view, react, reply, expiry, privacy rules, close friends, purge of expired media |
+| Social | groups (create, members, messages), blogs (publish, like, comment, feed), Universe posts (react, comment), polls (vote, single choice), events (interest), reports and the admin queue |
+| Push | VAPID signing, aes128gcm encryption, subscribe / dedupe / unsubscribe, per-kind preferences, test delivery to several devices, `410` retirement, outbox retry with backoff |
+| Storage | atomic writes, concurrent sends from two accounts, corrupt-file quarantine |
+| Deployment | `application` WSGI entry point, `/api/health`, service worker served from the site root |
+
+The push tests use a local HTTPS "push service" with a self-signed CA, so the
+encryption and VAPID headers are checked for real instead of being mocked. Nothing
+in the suite contacts Google or Mozilla.
 
 ## Deploying
 
@@ -147,41 +229,80 @@ avoids.
 
 ### PythonAnywhere
 
-PythonAnywhere is a good fit: free accounts support long-polling, which
-Socket.IO falls back to automatically (WebSockets need a paid account, and are
-optional — the app works either way).
+Read this first: PythonAnywhere's classic **Web** tab is a plain WSGI host without
+WebSockets. Socket.IO falls back to long-polling there, which works for chat but
+keeps a request open per connected browser, so it is fine for a couple of people
+and not much more. PythonAnywhere also runs a beta **async site** (gunicorn +
+eventlet) with real WebSockets, which is the better fit when you can use it.
 
-1. Upload the project (or `git clone`) into `/home/<user>/breadgram`.
+#### A. Async site — WebSockets (recommended if available)
+
+1. Clone or upload the project to `/home/<user>/breadgram`.
 2. In a Bash console:
    ```bash
    cd ~/breadgram
    python3 -m venv .venv && source .venv/bin/activate
-   pip install -r requirements.txt
-   python -c "import app"        # creates data/*.json
+   pip install -r requirements.txt gunicorn eventlet
+   python generate_vapid_keys.py
+   python -c "import app"        # creates data/*.json and the upload folders
    ```
-3. Web tab → **Add a new web app** → **Manual configuration** → pick the same
-   Python version as your virtualenv.
-4. Set the virtualenv path to `/home/<user>/breadgram/.venv`.
-5. Edit the WSGI configuration file and replace its contents with:
-   ```python
-   import sys
-   sys.path.insert(0, "/home/<user>/breadgram")
-   from app import application as application   # noqa: F401
+3. Create the site with the beta runner (`pa` is only present on accounts in the
+   beta; otherwise ask support to enable async sites):
+   ```bash
+   pa website create --domain <user>.pythonanywhere.com \
+     --command '/home/<user>/breadgram/.venv/bin/gunicorn \
+       --worker-class eventlet -w 1 \
+       --chdir /home/<user>/breadgram \
+       --bind unix:${DOMAIN_SOCKET} \
+       --env SOCKETIO_ASYNC_MODE=eventlet \
+       --env SECRET_KEY=<long-random-string> \
+       --env VAPID_SUBJECT=mailto:you@example.com \
+       app:application'
    ```
-6. Under **Static files**, map URL `/static/` to `/home/<user>/breadgram/static`.
-7. Set environment variables in the WSGI file *before* the import, or in
-   `~/.bashrc` — the important one is `SECRET_KEY`:
+4. Open `https://<user>.pythonanywhere.com`.
+
+`-w 1` is not a typo: the JSON store is a single-writer design, and a second
+worker would double every socket connection and fight over the same files.
+
+#### B. Classic WSGI web app — long-polling
+
+1. Follow step 1 and step 2 above, but do not install `gunicorn`/`eventlet`.
+2. **Web** tab → **Add a new web app** → **Manual configuration** → pick the same
+   Python version as the virtualenv.
+3. Set the virtualenv path to `/home/<user>/breadgram/.venv`.
+4. Replace the default WSGI file with:
    ```python
    import os
-   os.environ.setdefault("SECRET_KEY", "a-long-random-string")
-   ```
-8. Reload the web app and open `https://<user>.pythonanywhere.com`.
+   import sys
 
-Notes for the free tier: outbound internet is restricted to a whitelist, so link
-previews for arbitrary sites will fail — the message still renders the plain
-clickable link, which is the documented fallback. Calls work over HTTPS, but
-PythonAnywhere's free tier has limited bandwidth and no TURN server, so expect
-peer-to-peer calls to work only between friendly networks.
+   sys.path.insert(0, "/home/<user>/breadgram")
+   os.environ.setdefault("SECRET_KEY", "<long-random-string>")
+   os.environ.setdefault("VAPID_SUBJECT", "mailto:you@example.com")
+   os.environ.setdefault("SOCKETIO_ASYNC_MODE", "threading")
+
+   from app import application as application   # noqa: F401
+   ```
+5. Optional but faster: add a static files mapping, URL `/static/` → directory
+   `/home/<user>/breadgram/static`.
+6. Reload the web app and open the HTTPS URL.
+
+#### Notes that apply to both paths
+
+- Add the three scripts from **Scheduled tasks** in the **Tasks** tab
+  (`python3 /home/<user>/breadgram/tasks/process_push_queue.py`, and so on). The
+  free tier allows one daily task; hourly or five-minutely jobs need a paid plan.
+  Without the push queue task, pushes that fail once are retried on the next visit
+  instead of automatically.
+- Free accounts have a restricted outbound network. Link previews to arbitrary
+  sites may fail (the message still renders a normal clickable link), and push to
+  the browser vendors' endpoints should be checked with **Send test** in
+  Settings → Notifications.
+- Uploads count against the free 512 MB disk quota: run
+  `tasks/prune_storage.py --dry-run` occasionally, then without the flag.
+- Calls work because PythonAnywhere serves HTTPS, but the free tier has no TURN
+  server; peer-to-peer calls succeed only between friendly networks.
+- Web Push and the service worker need HTTPS, which PythonAnywhere provides.
+
 
 ### VPS / any Linux box (gunicorn)
 
@@ -243,13 +364,27 @@ token, returned by login, so a native client never needs cookies.
 | GET | `/api/health` | Liveness probe |
 | GET | `/api/blogs` | Published articles (`?q=&tag=&category=`) |
 | POST | `/api/blogs` | Create or update an article |
-| GET | `/api/universe/posts` | Community feed (`?tab=latest\|trending\|official\|following`) |
-| POST | `/api/universe/posts` | Create a post, poll or event |
-| GET | `/api/polls/<id>` | Poll with results |
-| POST | `/api/polls/<id>/vote` | Cast one vote |
-| GET | `/api/events/<id>` | Event with attendees |
+| POST | `/api/blogs/<id>/like` | Like or unlike |
+| POST | `/api/blogs/<id>/comments` | Comment on an article |
+| GET | `/api/posts` | Universe feed (`?tab=latest\|trending\|official\|following`) |
+| POST | `/api/posts` | Publish a post (`{title, body, kind}`) |
+| POST | `/api/posts/<id>/react` | `{emoji}` from the supported set |
+| POST | `/api/posts/<id>/comments` | Comment on a post |
+| GET | `/api/polls` | Polls, newest first |
+| POST | `/api/polls` | Create a poll (`{question, options}`) |
+| POST | `/api/polls/<id>/vote` | `{option_ids: [...]}`, one vote per person |
+| GET | `/api/events` | Upcoming events |
+| POST | `/api/events` | Create an event |
 | POST | `/api/events/<id>/interest` | `{state: "going"\|"interested"\|"none"}` |
-| POST | `/api/users/<id>/follow` | Follow or unfollow |
+| POST | `/api/reports` | Report a post or comment |
+| POST | `/api/follow/<user_id>` | Follow, request to follow, or unfollow |
+| GET | `/api/notifications` | Notification inbox |
+| GET | `/vapid-public-key` | Public VAPID key for the browser subscription |
+| GET | `/api/push/status` | Configured? how many devices? preferences |
+| POST | `/api/push/subscribe` | Store a `PushSubscription` JSON from the browser |
+| POST | `/api/push/unsubscribe` | `{endpoint}` — forget one device |
+| POST | `/api/push/preferences` | `{enabled, message_preview, kinds: {...}}` |
+| POST | `/api/push/test` | Send one test notification to this account |
 | GET | `/api/admin/overview` | Platform statistics (owner/admin only) |
 | GET | `/api/admin/reports` | Moderation queue |
 | PATCH | `/api/admin/users/<id>` | Role or suspension change |
@@ -263,6 +398,10 @@ Real-time events for a native client are plain Socket.IO (connect with
 `auth={"token": ...}`): `message:new`, `message:read`, `message:deleted`,
 `typing:start`, `typing:stop`, `presence`, plus the `call:*` signalling family.
 Any Socket.IO client library — Python, Java, Kotlin, Swift — can speak it.
+
+A native client should also POST its push subscription to `/api/push/subscribe`
+using the FCM (or APNs-via-FCM) token flow: the endpoint expects the same
+`{endpoint, keys: {p256dh, auth}}` shape the browser produces.
 
 ## Project layout
 

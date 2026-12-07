@@ -230,6 +230,8 @@
   function cleanup() {
     clearInterval(durationTimer);
     durationTimer = null;
+    clearTimeout(ringTimer);
+    ringTimer = null;
     stopRingtone();
     if (peerConnection) {
       try { peerConnection.close(); } catch (e) {}
@@ -448,6 +450,14 @@
       session.id = payload.call_id;
       els.status.textContent = session.kind === 'video' ? 'Ringing…' : 'Calling…';
       beep(520, 0.16);
+      // The server rings for CALL_RING_SECONDS; stop waiting at the same point
+      // so the callee is not left with a stale incoming call.
+      clearTimeout(ringTimer);
+      ringTimer = setTimeout(function () {
+        if (!session || session.connected || session.direction !== 'out') return;
+        hangup(true);
+        deps.toast('No answer.', 'info', 2600);
+      }, 46000);
     });
 
     socket.on('call:incoming', function (payload) {
@@ -469,6 +479,8 @@
 
     socket.on('call:accepted', function (payload) {
       if (!session || payload.call_id !== session.id) return;
+      clearTimeout(ringTimer);
+      ringTimer = null;
       els.status.textContent = 'Connecting…';
       createPeerConnection();
       sendOffer();
